@@ -37,8 +37,20 @@ struct kblb_hdr {
 	/* public key keyblb tag */
 	kblb_tag_t pubk_tag;
 	/* rollback index keyblb tag */
-	kblb_tag_t rbk_tags[AVB_MAX_NUMBER_OF_ROLLBACK_INDEX_SLOTS];
+	kblb_tag_t rbk_tags[AVB_MAX_NUMBER_OF_ROLLBACK_INDEX_LOCATIONS];
 };
 typedef struct kblb_hdr kblb_hdr_t;
+
+#ifdef TRUSTY_KEYSLOT_PACKAGE
+#define RPMBKEY_LEN (32 + CAAM_PAD)
+#define KEYPACK_MAGIC "!KS"
+
+struct keyslot_package
+{
+    char magic[4];
+    unsigned int rpmb_keyblob_len;
+    unsigned char rpmb_keyblob[RPMBKEY_LEN];
+};
+#endif
 
 #endif

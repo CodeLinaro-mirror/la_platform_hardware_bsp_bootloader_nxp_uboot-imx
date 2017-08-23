@@ -20,11 +20,11 @@
 #define FSL_AVB_DEV "mmc"
 
 
-static block_dev_desc_t *fs_dev_desc = NULL;
-static block_dev_desc_t *get_mmc_desc(void) {
-	extern int mmc_get_env_devno(void);
-	int dev_no = mmc_get_env_devno();
-	return get_dev(FSL_AVB_DEV, dev_no);
+static struct blk_desc *fs_dev_desc = NULL;
+static struct blk_desc *get_mmc_desc(void) {
+	extern int mmc_get_env_dev(void);
+	int dev_no = mmc_get_env_dev();
+	return blk_get_dev(FSL_AVB_DEV, dev_no);
 }
 
  /* Reads |num_bytes| from offset |offset| from partition with name
@@ -96,7 +96,7 @@ static block_dev_desc_t *get_mmc_desc(void) {
 	// one block a time
 	while (bs <= be) {
 		memset(bdata, 0, blksz);
-		if (!fs_dev_desc->block_read(fs_dev_desc->dev, bs, 1, bdata)) {
+		if (!fs_dev_desc->block_read(fs_dev_desc, bs, 1, bdata)) {
 			ret = AVB_IO_RESULT_ERROR_IO;
 			goto fail;
 		}
@@ -199,7 +199,7 @@ fail:
 		}
 		VDEBUG("cur: bs=%ld, num=%ld, start=%ld, cnt=%ld dst=0x%08x\n",
 				bs, blk_num, s, cnt, dst);
-		if (!fs_dev_desc->block_read(fs_dev_desc->dev, bs, blk_num, dst)) {
+		if (!fs_dev_desc->block_read(fs_dev_desc, bs, blk_num, dst)) {
 			ret = AVB_IO_RESULT_ERROR_IO;
 			goto fail;
 		}
@@ -304,7 +304,7 @@ fail:
 		if (num_write + cnt >  num_bytes)
 			cnt = num_bytes - num_write;
 		if (!s || cnt != blksz) { //read blk first
-			if (!fs_dev_desc->block_read(fs_dev_desc->dev, bs, 1, bdata)) {
+			if (!fs_dev_desc->block_read(fs_dev_desc, bs, 1, bdata)) {
 				ret = AVB_IO_RESULT_ERROR_IO;
 				goto fail;
 			}
@@ -312,7 +312,7 @@ fail:
 		memcpy(bdata + s, in_buf, cnt); //change data
 		VDEBUG("cur: bs=%ld, start=%ld, cnt=%ld bdata=0x%08x\n",
 				bs, s, cnt, bdata);
-		if (!fs_dev_desc->block_write(fs_dev_desc->dev, bs, 1, bdata)) {
+		if (!fs_dev_desc->block_write(fs_dev_desc, bs, 1, bdata)) {
 			ret = AVB_IO_RESULT_ERROR_IO;
 			goto fail;
 		}

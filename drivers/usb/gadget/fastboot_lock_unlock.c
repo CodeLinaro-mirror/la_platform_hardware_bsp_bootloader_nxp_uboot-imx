@@ -28,16 +28,17 @@
  * SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
-#include <common.h>
-#include <linux/types.h>
-#include <part.h>
-#include <ext_common.h>
-#include <stdio_dev.h>
-#include <stdlib.h>
-
 #include <fsl_fastboot.h>
 #include "fastboot_lock_unlock.h"
 
+#include <common.h>
+#include <mapmem.h>
+#include <linux/types.h>
+#include <part.h>
+#include <mmc.h>
+#include <ext_common.h>
+#include <stdio_dev.h>
+#include <stdlib.h>
 
 #ifdef FASTBOOT_ENCRYPT_LOCK
 
@@ -49,21 +50,21 @@
 
 #endif
 
-extern int mmc_get_env_devno(void);
+int fastboot_flash_find_index(const char *name);
 
-#ifndef FASTBOOT_ENCRYPT_LOCK
+#if !defined(FASTBOOT_ENCRYPT_LOCK) || defined(NON_SECURE_FASTBOOT)
 
 /*
  * This will return FASTBOOT_LOCK, FASTBOOT_UNLOCK or FASTBOOT_ERROR
  */
-static inline FbLockState decrypt_lock_store(unsigned char* bdata) {
+static inline unsigned char decrypt_lock_store(unsigned char* bdata) {
 	if (*bdata >= FASTBOOT_LOCK_NUM)
 		return FASTBOOT_LOCK_ERROR;
 	else
 		return *bdata;
 }
 
-static inline int encrypt_lock_store(FbLockState lock, unsigned char *bdata) {
+static inline int encrypt_lock_store(FbLockState lock, unsigned char* bdata) {
 	*bdata  = lock;
 	return 0;
 }
@@ -90,7 +91,7 @@ static int generate_salt(unsigned char* salt) {
 
 }
 
-static FbLockState decrypt_lock_store(unsigned char *bdata) {
+static unsigned char decrypt_lock_store(unsigned char *bdata) {
 	unsigned char plain_data[ENDATA_LEN];
 	int p = 0, ret;
 
@@ -102,31 +103,31 @@ static FbLockState decrypt_lock_store(unsigned char *bdata) {
 		return FASTBOOT_LOCK_ERROR;
 	}
 #ifdef FASTBOOT_LOCK_DEBUG
-	DEBUG("Decrypt data block are:\n \t=======\t\n");
+	FB_DEBUG("Decrypt data block are:\n \t=======\t\n");
 	for (p = 0; p < ENDATA_LEN; p++) {
-		DEBUG("0x%2x  ", *(bdata + p));
+		FB_DEBUG("0x%2x  ", *(bdata + p));
 		if (p % 16 == 0)
-			DEBUG("\n");
+			FB_DEBUG("\n");
 	}
-	DEBUG("\n \t========\t\n");
+	FB_DEBUG("\n \t========\t\n");
 	for (p = ENDATA_LEN; p < (ENDATA_LEN + ENDATA_LEN + 48 ); p++) {
-		DEBUG("0x%2x  ", *(bdata + p));
+		FB_DEBUG("0x%2x  ", *(bdata + p));
 		if (p % 16 == 0)
-			DEBUG("\n");
+			FB_DEBUG("\n");
 	}
 
-	DEBUG("\n plain text are:\n");
+	FB_DEBUG("\n plain text are:\n");
 	for (p = 0; p < ENDATA_LEN; p++) {
-		DEBUG("0x%2x  ", plain_data[p]);
+		FB_DEBUG("0x%2x  ", plain_data[p]);
 		if (p % 16 == 0)
-			DEBUG("\n");
+			FB_DEBUG("\n");
 	}
-	DEBUG("\n");
+	FB_DEBUG("\n");
 #endif
 
 	for (p = 0; p < ENDATA_LEN-1; p++) {
 		if (*(bdata+p) != plain_data[p]) {
-			DEBUG("Verify salt in decrypt error on pointer %d\n", p);
+			FB_DEBUG("Verify salt in decrypt error on pointer %d\n", p);
 			return FASTBOOT_LOCK_ERROR;
 		}
 	}
@@ -163,15 +164,15 @@ static int encrypt_lock_store(FbLockState lock, unsigned char* bdata) {
 
 #ifdef FASTBOOT_LOCK_DEBUG
 	int i = 0;
-	DEBUG("encrypt plain_text:\n");
+	FB_DEBUG("encrypt plain_text:\n");
 	for (i = 0; i < ENDATA_LEN; i++) {
-		DEBUG("0x%2x\t", *(bdata+i));
+		FB_DEBUG("0x%2x\t", *(bdata+i));
 		if (i % 16 == 0)
 			printf("\n");
 	}
 	printf("\nto:\n");
 	for (i=0; i < ENDATA_LEN + 48; i++) {
-		DEBUG("0x%2x\t", *(bdata + ENDATA_LEN + i));
+		FB_DEBUG("0x%2x\t", *(bdata + ENDATA_LEN + i));
 		if (i % 16 == 0)
 			printf("\n");
 	}
@@ -186,22 +187,21 @@ static int encrypt_lock_store(FbLockState lock, unsigned char* bdata) {
 #endif
 
 static char mmc_dev_part[16];
-static char* get_mmc_part(const char *part_name) {
-	u32 dev_no = mmc_get_env_devno();
-	struct fastboot_ptentry *ptentry = fastboot_flash_find_ptn(part_name);
-	if(ptentry != NULL) {
-		sprintf(mmc_dev_part,"%x:%x",dev_no, ptentry->partition_index);
-		return mmc_dev_part;
-	}
-	else
-		return NULL;
+static char* get_mmc_part(int part) {
+	u32 dev_no = mmc_get_env_dev();
+	sprintf(mmc_dev_part,"%x:%x",dev_no, part);
+	return mmc_dev_part;
+}
+
+static inline void set_lock_disable_data(unsigned char* bdata) {
+	*(bdata + SECTOR_SIZE -1) = 0;
 }
 
 /*
  * The enabling value is stored in the last byte of target partition.
  */
-static inline FbLockEnableResult lock_enable_parse(unsigned char* bdata) {
-	DEBUG("lock_enable_parse: 0x%x\n", *(bdata + SECTOR_SIZE -1));
+static inline unsigned char lock_enable_parse(unsigned char* bdata) {
+	FB_DEBUG("lock_enable_parse: 0x%x\n", *(bdata + SECTOR_SIZE -1));
 	if (*(bdata + SECTOR_SIZE -1) >= FASTBOOT_UL_NUM)
 		return FASTBOOT_UL_ERROR;
 	else
@@ -215,38 +215,38 @@ static FbLockState g_lockstat = FASTBOOT_UNLOCK;
  * to store the fastboot lock&unlock status
  */
 int fastboot_set_lock_stat(FbLockState lock) {
-	block_dev_desc_t *fs_dev_desc;
+	struct blk_desc *fs_dev_desc;
 	disk_partition_t fs_partition;
 	unsigned char *bdata;
-	const char *mmc_part_str;
+	int mmc_id;
 	int status, ret;
-
-	mmc_part_str = get_mmc_part(FASTBOOT_PARTITION_FBMISC);
-	if (mmc_part_str == NULL) {
-		goto fail2;
-	}
-
-	status = get_device_and_partition(FSL_FASTBOOT_FB_DEV,
-		mmc_part_str,
-		&fs_dev_desc, &fs_partition, 1);
-	if (status < 0) {
-		printf("%s:error in getdevice partition.\n", __FUNCTION__);
-		goto fail2;
-	}
-	DEBUG("%s %s partition.start=%d, size=%d\n",FSL_FASTBOOT_FB_DEV,
-		mmc_part_str, fs_partition.start, fs_partition.size);
 
 	bdata = (unsigned char *)memalign(ALIGN_BYTES, SECTOR_SIZE);
 	if (bdata == NULL)
 		goto fail2;
 	memset(bdata, 0, SECTOR_SIZE);
 
+	mmc_id = fastboot_flash_find_index(FASTBOOT_PARTITION_FBMISC);
+	if (mmc_id < 0) {
+		printf("%s: error in get mmc part\n", __FUNCTION__);
+		ret = -1;
+		goto fail;
+	}
+	status = blk_get_device_part_str(FSL_FASTBOOT_FB_DEV,
+		get_mmc_part(mmc_id),
+		&fs_dev_desc, &fs_partition, 1);
+	if (status < 0) {
+		printf("%s:error in getdevice partition.\n", __FUNCTION__);
+		ret = -1;
+		goto fail;
+	}
+
 	status = encrypt_lock_store(lock, bdata);
 	if (status < 0) {
 		ret = -1;
 		goto fail;
 	}
-	status = fs_dev_desc->block_write(fs_dev_desc->dev, fs_partition.start, 1, bdata);
+	status = fs_dev_desc->block_write(fs_dev_desc, fs_partition.start, 1, bdata);
 	if (!status) {
 		printf("%s:error in block write.\n", __FUNCTION__);
 		ret = -1;
@@ -262,40 +262,40 @@ fail2:
 }
 
 FbLockState fastboot_get_lock_stat(void) {
-	block_dev_desc_t *fs_dev_desc;
+	struct blk_desc *fs_dev_desc;
 	disk_partition_t fs_partition;
 	unsigned char *bdata;
-	const char *mmc_part_str;
-	int status;
+	int mmc_id;
 	FbLockState ret;
-
-	mmc_part_str = get_mmc_part(FASTBOOT_PARTITION_FBMISC);
-	if (mmc_part_str == NULL) {
-		printf("%s: error in get mmc part\n", __FUNCTION__);
-		return g_lockstat;
-	}
-
-	status = get_device_and_partition(FSL_FASTBOOT_FB_DEV,
-		mmc_part_str,
-		&fs_dev_desc, &fs_partition, 1);
-
-	if (status < 0) {
-		printf("%s:error in getdevice partition.\n", __FUNCTION__);
-		return g_lockstat;
-	}
-	DEBUG("%s %s partition.start=%d, size=%d\n",FSL_FASTBOOT_FB_DEV,
-		mmc_part_str, fs_partition.start, fs_partition.size);
 
 	bdata = (unsigned char *)memalign(ALIGN_BYTES, SECTOR_SIZE);
 	if (bdata == NULL)
 		return g_lockstat;
 
-	status = fs_dev_desc->block_read(fs_dev_desc->dev, fs_partition.start, 1, bdata);
+	int status;
+	mmc_id = fastboot_flash_find_index(FASTBOOT_PARTITION_FBMISC);
+	if (mmc_id < 0) {
+		printf("%s: error in get mmc part\n", __FUNCTION__);
+		ret = g_lockstat;
+		goto fail;
+	}
+	status = blk_get_device_part_str(FSL_FASTBOOT_FB_DEV,
+		get_mmc_part(mmc_id),
+		&fs_dev_desc, &fs_partition, 1);
+
+	if (status < 0) {
+		printf("%s:error in getdevice partition.\n", __FUNCTION__);
+		ret = g_lockstat;
+		goto fail;
+	}
+
+	status = fs_dev_desc->block_read(fs_dev_desc, fs_partition.start, 1, bdata);
 	if (!status) {
 		printf("%s:error in block read.\n", __FUNCTION__);
 		ret = FASTBOOT_LOCK_ERROR;
 		goto fail;
 	}
+
 	ret = decrypt_lock_store(bdata);
 fail:
 	free(bdata);
@@ -307,59 +307,97 @@ fail:
  * which is managed by PresistDataService
  */
 
-#ifdef CONFIG_BRILLO_SUPPORT
+#ifdef CONFIG_ENABLE_LOCKSTATUS_SUPPORT
 //Brillo has no presist data partition
 FbLockEnableResult fastboot_lock_enable(void) {
 	return FASTBOOT_UL_ENABLE;
 }
+void set_fastboot_lock_disable(void) {
+}
 #else
-FbLockEnableResult fastboot_lock_enable() {
-	block_dev_desc_t *fs_dev_desc;
+void set_fastboot_lock_disable(void) {
+	struct blk_desc *fs_dev_desc;
 	disk_partition_t fs_partition;
 	unsigned char *bdata;
-	const char *mmc_part_str;
+	int mmc_id;
+
+	bdata = (unsigned char *)memalign(ALIGN_BYTES, SECTOR_SIZE);
+	if (bdata == NULL)
+		return;
+	set_lock_disable_data(bdata);
 	int status;
-	FbLockEnableResult ret;
-
-	mmc_part_str = get_mmc_part(FASTBOOT_PARTITION_PRDATA);
-	if (mmc_part_str == NULL) {
+	mmc_id = fastboot_flash_find_index(FASTBOOT_PARTITION_PRDATA);
+	if (mmc_id < 0) {
 		printf("%s: error in get mmc part\n", __FUNCTION__);
-		return FASTBOOT_UL_ERROR;
+		goto fail;
 	}
-
-	status = get_device_and_partition(FSL_FASTBOOT_FB_DEV,
-		mmc_part_str,
+	status = blk_get_device_part_str(FSL_FASTBOOT_FB_DEV,
+		get_mmc_part(mmc_id),
 		&fs_dev_desc, &fs_partition, 1);
 	if (status < 0) {
 		printf("%s:error in getdevice partition.\n", __FUNCTION__);
-		return FASTBOOT_UL_ERROR;
+		goto fail;
 	}
 
-    //The data is stored in the last blcok of this partition.
 	lbaint_t target_block = fs_partition.start + fs_partition.size - 1;
-	DEBUG("target_block.start=%d, size=%d target_block=%d\n", fs_partition.start, fs_partition.size, target_block);
+	status = fs_dev_desc->block_write(fs_dev_desc, target_block, 1, bdata);
+	if (!status) {
+		printf("%s: error in block read\n", __FUNCTION__);
+		goto fail;
+	}
+
+fail:
+	free(bdata);
+	return;
+
+}
+FbLockEnableResult fastboot_lock_enable() {
+	struct blk_desc *fs_dev_desc;
+	disk_partition_t fs_partition;
+	unsigned char *bdata;
+	int mmc_id;
+	FbLockEnableResult ret;
 
 	bdata = (unsigned char *)memalign(ALIGN_BYTES, SECTOR_SIZE);
 	if (bdata == NULL)
 		return FASTBOOT_UL_ERROR;
-	status = fs_dev_desc->block_read(fs_dev_desc->dev, target_block, 1, bdata);
+	int status;
+	mmc_id = fastboot_flash_find_index(FASTBOOT_PARTITION_PRDATA);
+	if (mmc_id < 0) {
+		printf("%s: error in get mmc part\n", __FUNCTION__);
+		ret = FASTBOOT_UL_ERROR;
+		goto fail;
+	}
+	status = blk_get_device_part_str(FSL_FASTBOOT_FB_DEV,
+		get_mmc_part(mmc_id),
+		&fs_dev_desc, &fs_partition, 1);
+	if (status < 0) {
+		printf("%s:error in getdevice partition.\n", __FUNCTION__);
+		ret = FASTBOOT_UL_ERROR;
+		goto fail;
+	}
+
+    //The data is stored in the last blcok of this partition.
+	lbaint_t target_block = fs_partition.start + fs_partition.size - 1;
+	status = fs_dev_desc->block_read(fs_dev_desc, target_block, 1, bdata);
 	if (!status) {
 		printf("%s: error in block read\n", __FUNCTION__);
 		ret = FASTBOOT_UL_ERROR;
 		goto fail;
 	}
 	int i = 0;
-	DEBUG("\n PRIST last sector is:\n");
+	FB_DEBUG("\n PRIST last sector is:\n");
 	for (i = 0; i < SECTOR_SIZE; i++) {
-		DEBUG("0x%x  ", *(bdata + i));
+		FB_DEBUG("0x%x  ", *(bdata + i));
 		if (i % 32 == 0)
-			DEBUG("\n");
+			FB_DEBUG("\n");
 	}
-	DEBUG("\n");
+	FB_DEBUG("\n");
 	ret = lock_enable_parse(bdata);
 fail:
 	free(bdata);
 	return ret;
+
 }
 #endif
 
@@ -396,29 +434,29 @@ int display_lock(FbLockState lock, int verify) {
 
 }
 
-int fastboot_wipe_data_partition(void) {
-	block_dev_desc_t *fs_dev_desc;
+int fastboot_wipe_data_partition(void)
+{
+	struct blk_desc *fs_dev_desc;
 	disk_partition_t fs_partition;
 	int status;
-	const char *mmc_part_str;
-
-	mmc_part_str = get_mmc_part(FASTBOOT_PARTITION_DATA);
-	if (mmc_part_str == NULL) {
+	int mmc_id;
+	mmc_id = fastboot_flash_find_index(FASTBOOT_PARTITION_DATA);
+	if (mmc_id < 0) {
 		printf("%s: error in get mmc part\n", __FUNCTION__);
 		return -1;
 	}
-	status = get_device_and_partition(FSL_FASTBOOT_FB_DEV,
-		mmc_part_str, &fs_dev_desc, &fs_partition, 1);
+	status = blk_get_device_part_str(FSL_FASTBOOT_FB_DEV,
+		get_mmc_part(mmc_id), &fs_dev_desc, &fs_partition, 1);
 	if (status < 0) {
 		printf("error in get device partition for wipe /data\n");
 		return -1;
 	}
-	DEBUG("fs->start=%x, size=%d\n", fs_partition.start, fs_partition.size);
-	status = fs_dev_desc->block_erase(fs_dev_desc->dev, fs_partition.start , fs_partition.size );
+	status = fs_dev_desc->block_erase(fs_dev_desc, fs_partition.start , fs_partition.size );
 	if (status != fs_partition.size ) {
 		printf("erase not complete\n");
 		return -1;
 	}
 	mdelay(2000);
+
 	return 0;
 }
