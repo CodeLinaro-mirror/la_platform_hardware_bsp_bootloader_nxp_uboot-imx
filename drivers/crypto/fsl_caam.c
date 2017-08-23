@@ -87,6 +87,7 @@ static uint8_t skeymod[] = {
 	0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, 0x00
 };
 
+
 /* arm v7 need 64 align */
 #define ALIGN_MASK 0xffffffc0
 
@@ -123,17 +124,6 @@ uint32_t caam_decap_blob(uint32_t plain_text, uint32_t blob_addr, uint32_t size)
 
 	/* Buffer that holds blob */
 
-	/**** Prepare partition and page, and start the job to create the blob ***/
-#if 0
-    ret = caam_page_alloc(PAGE_1, PARTITION_1);
-    if(ret != SUCCESS)
-        return ret;
-
-    /* Now configure the access rights of the partition */
-    __raw_writel(KS_G1, CAAM_SMAG1JR0(PARTITION_1)); // set group 1
-    __raw_writel(0, CAAM_SMAG2JR0(PARTITION_1));     // clear group 2
-	__raw_writel(PERM, CAAM_SMAPJR0(PARTITION_1));   // set permissions & locks
-#endif
 
 	/* TODO: Fix Hardcoded Descriptor */
 	decap_dsc[0] = (uint32_t)0xB0800008;
@@ -147,21 +137,20 @@ uint32_t caam_decap_blob(uint32_t plain_text, uint32_t blob_addr, uint32_t size)
 
 /* uncomment when using descriptor from "fsl_caam_internal.h"
    does not use key modifier. */
-#if 0
-    /* Fill in input blob addr in decap_dsc */
-    decap_dsc[5] = (uint32_t)blob;
-    /* Fill in the address where to decrypt the blob */
-    decap_dsc[7] = (uint32_t)SEC_MEM_PAGE1;
-#endif
 
     /* Run descriptor with result written to blob buffer */
     /* Add job to input ring */
 	g_input_ring[0] = (uint32_t)decap_dsc;
 
+	flush_dcache_range((uint32_t)blob_addr & ALIGN_MASK,
+			   (((uint32_t)blob_addr + 2 * size + 64) & ALIGN_MASK));
+	flush_dcache_range((uint32_t)plain_text & ALIGN_MASK,
+			   (((uint32_t)plain_text + 2 * size + 64) & ALIGN_MASK));
 	flush_dcache_range((uint32_t)decap_dsc & ALIGN_MASK,
 			   ((uint32_t)decap_dsc & ALIGN_MASK) + 128);
 	flush_dcache_range((uint32_t)g_input_ring & ALIGN_MASK,
 			   ((uint32_t)g_input_ring & ALIGN_MASK) + 128);
+
 	invalidate_dcache_range((uint32_t)decap_dsc & ALIGN_MASK,
 			   ((uint32_t)decap_dsc & ALIGN_MASK) + 128);
 	invalidate_dcache_range((uint32_t)g_input_ring & ALIGN_MASK,
@@ -169,8 +158,7 @@ uint32_t caam_decap_blob(uint32_t plain_text, uint32_t blob_addr, uint32_t size)
 	invalidate_dcache_range((uint32_t)blob_addr & ALIGN_MASK,
 			   (((uint32_t)blob_addr + 2 * size + 64) & ALIGN_MASK));
 	invalidate_dcache_range((uint32_t)plain_text & ALIGN_MASK,
-			   (((uint32_t)plain_text + 2 * size + 64) & ALIGN_MASK));
-
+				(((uint32_t)plain_text + 2 * size + 64) & ALIGN_MASK));
     /* Increment jobs added */
 	__raw_writel(1, CAAM_IRJAR0);
 
@@ -179,6 +167,8 @@ uint32_t caam_decap_blob(uint32_t plain_text, uint32_t blob_addr, uint32_t size)
 
 	// TODO: check if Secure memory is cacheable.
 	flush_dcache_range((uint32_t)g_output_ring & ALIGN_MASK,
+				((uint32_t)g_output_ring & ALIGN_MASK) + 128);
+	invalidate_dcache_range((uint32_t)g_output_ring & ALIGN_MASK,
 				((uint32_t)g_output_ring & ALIGN_MASK) + 128);
 	/* check that descriptor address is the one expected in the output ring */
 	if(g_output_ring[0] == (uint32_t)decap_dsc)
@@ -195,6 +185,7 @@ uint32_t caam_decap_blob(uint32_t plain_text, uint32_t blob_addr, uint32_t size)
 		printf("Error: blob decap job output ring descriptor address does" \
 	                " not match\n");
 	}
+
 
 	/* Remove job from Job Ring Output Queue */
 	__raw_writel(1, CAAM_ORJRR0);
@@ -220,20 +211,6 @@ uint32_t caam_gen_blob(uint32_t plain_data_addr, uint32_t blob_addr, uint32_t si
 	/* initialize the blob array */
 	memset(blob,0,size);
 
-    /**** Prepare partition and page, and start the job to create the blob ***/
-#if 0
-    ret = caam_page_alloc(PAGE_1, PARTITION_1);
-    if(ret != SUCCESS)
-	return ret;
-
-    /* Write the DEK to the partition. */
-    memcpy((uint32_t*)SEC_MEM_PAGE1, (uint32_t*)plain_data_addr, size);
-
-    /* Now configure the access rights of the partition */
-    //  __raw_writel(KS_G1, CAAM_SMAG1JR0(PARTITION_1)); // set group 1
-    //  __raw_writel(0, CAAM_SMAG2JR0(PARTITION_1));     // clear group 2
-    //   __raw_writel(PERM, CAAM_SMAPJR0(PARTITION_1));   // set permissions & locks
-#endif
 
     /* TODO: Fix Hardcoded Descriptor */
 	encap_dsc[0] = (uint32_t)0xB0800008;
@@ -245,30 +222,19 @@ uint32_t caam_gen_blob(uint32_t plain_data_addr, uint32_t blob_addr, uint32_t si
 	encap_dsc[6] = (uint32_t)blob;
 	encap_dsc[7] = (uint32_t)0x870D0000;
 
-    // uncomment when using descriptor from "fsl_caam_internal.h"
-    // does not use key modifier.
-#if 0
-    //
-    /* Fill in the address where the DEK resides */
-    encap_dsc[5] = (uint32_t)SEC_MEM_PAGE1;
-    /* Fill in output blob addr in encap_dsc */
-    encap_dsc[7] = (uint32_t)blob;
-#endif
-
     /* Run descriptor with result written to blob buffer */
     /* Add job to input ring */
 	g_input_ring[0] = (uint32_t)encap_dsc;
 
+	flush_dcache_range((uint32_t)plain_data_addr & ALIGN_MASK,
+			   (((uint32_t)plain_data_addr + 2 * size + 64) & ALIGN_MASK));
 	flush_dcache_range((uint32_t)encap_dsc & ALIGN_MASK,
 			   ((uint32_t)encap_dsc & ALIGN_MASK) + 128);
+	flush_dcache_range((uint32_t)blob & ALIGN_MASK,
+			   (((uint32_t)blob + 2 * size + 64) & ALIGN_MASK));
 	flush_dcache_range((uint32_t)g_input_ring & ALIGN_MASK,
 			   ((uint32_t)g_input_ring & ALIGN_MASK) + 128);
-	invalidate_dcache_range((uint32_t)encap_dsc & ALIGN_MASK,
-			   ((uint32_t)encap_dsc & ALIGN_MASK) + 128);
-	invalidate_dcache_range((uint32_t)g_input_ring & ALIGN_MASK,
-			   ((uint32_t)g_input_ring & ALIGN_MASK) + 128);
-	invalidate_dcache_range((uint32_t)plain_data_addr & ALIGN_MASK,
-			   (((uint32_t)plain_data_addr + 2 * size + 64) & ALIGN_MASK));
+
 	invalidate_dcache_range((uint32_t)blob & ALIGN_MASK,
 			   (((uint32_t)blob + 2 * size + 64) & ALIGN_MASK));
 	/* Increment jobs added */
@@ -362,7 +328,6 @@ uint32_t caam_hwrng(uint8_t *output_ptr, uint32_t output_len) {
 	return ret;
 }
 
-
 /*!
  * Initialize the CAAM.
  *
@@ -370,12 +335,11 @@ uint32_t caam_hwrng(uint8_t *output_ptr, uint32_t output_len) {
 void caam_open(void)
 {
 	uint32_t temp_reg;
+	//uint32_t addr;
 
     /* switch on the clock */
 #if defined(CONFIG_MX6)
 	struct mxc_ccm_reg *mxc_ccm = (struct mxc_ccm_reg *)CCM_BASE_ADDR;
-	//uint32_t addr;
-
 	temp_reg = __raw_readl(&mxc_ccm->CCGR0);
 	temp_reg |= MXC_CCM_CCGR0_CAAM_SECURE_MEM_MASK |
 		MXC_CCM_CCGR0_CAAM_WRAPPER_ACLK_MASK |
@@ -437,8 +401,8 @@ void caam_open(void)
 	/* Add job to input ring */
 	g_input_ring[0] = (uint32_t)rng_inst_dsc;
 
-	flush_dcache_range((uint32_t)g_input_ring & ALIGN_MASK,
-			   ((uint32_t)g_input_ring & ALIGN_MASK) + 128);
+	flush_dcache_range((uint32_t)g_input_ring & 0xffffffe0,
+			   ((uint32_t)g_input_ring & 0xffffffe0) + 128);
 	/* Increment jobs added */
 	__raw_writel(1, CAAM_IRJAR0);
 
@@ -446,8 +410,8 @@ void caam_open(void)
 	while(__raw_readl(CAAM_ORSFR0) != 1);
 
 
-	invalidate_dcache_range((uint32_t)g_output_ring & ALIGN_MASK,
-				((uint32_t)g_output_ring & ALIGN_MASK) + 128);
+	invalidate_dcache_range((uint32_t)g_output_ring & 0xffffffe0,
+				((uint32_t)g_output_ring & 0xffffffe0) + 128);
 
 	/* check that descriptor address is the one expected in the out ring */
 	if(g_output_ring[0] == (uint32_t)rng_inst_dsc)
@@ -472,13 +436,10 @@ void caam_open(void)
 		temp_reg = __raw_readl(CAAM_RDSTA);
 		if (temp_reg != (RDSTA_IF0 | RDSTA_SKVN))
 		{
-
 			printf("Error: RNG instantiation failed 0x%X\n", temp_reg);
 		}
-
 		/* Remove job from Job Ring Output Queue */
 		__raw_writel(1, CAAM_ORJRR0);
 	}
-
 	return;
 }

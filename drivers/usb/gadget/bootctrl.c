@@ -12,7 +12,6 @@
 #include <linux/stat.h>
 static unsigned int g_slot_selected;
 static const char *g_slot_suffix[SLOT_NUM] = {"_a", "_b"};
-
 static int init_slotmeta(struct boot_ctl *ptbootctl);
 
 static int strcmp_l1(const char *s1, const char *s2)
@@ -68,6 +67,8 @@ static unsigned int slot_find(struct boot_ctl *ptbootctl)
 	return slot;
 }
 
+
+
 static int read_bootctl(struct boot_ctl *ptbootctl)
 {
 	int ret = 0;
@@ -79,10 +80,10 @@ static int read_bootctl(struct boot_ctl *ptbootctl)
 
 	if (ptbootctl == NULL)
 		return -1;
-	ret = rw_block(true, &p_block, &blk_size, NULL,
+	ret = bcb_rw_block(true, &p_block, &blk_size, NULL,
 			BOOTCTRL_OFFSET, sizeof(struct boot_ctl));
 	if (ret) {
-		printf("read_bootctl, rw_block read failed\n");
+		printf("read_bootctl, bcb_rw_block read failed\n");
 		return -1;
 	}
 
@@ -131,20 +132,20 @@ static int write_bootctl(struct boot_ctl *ptbootctl)
 	ptbootctl->crc = crc32(0, (unsigned char *)ptbootctl + CRC_DATA_OFFSET,
 		sizeof(struct boot_ctl) - CRC_DATA_OFFSET);
 
-	ret = rw_block(true, &p_block, &blk_size, NULL,
+	ret = bcb_rw_block(true, &p_block, &blk_size, NULL,
 				BOOTCTRL_OFFSET, sizeof(struct boot_ctl));
 	if (ret) {
-		printf("write_bootctl, rw_block read failed\n");
+		printf("write_bootctl, bcb_rw_block read failed\n");
 		return -1;
 	}
 	offset_in_block = BOOTCTRL_OFFSET%blk_size;
 	memcpy(p_block + offset_in_block, ptbootctl, sizeof(struct boot_ctl));
 
-	ret = rw_block(false, NULL, NULL, p_block,
+	ret = bcb_rw_block(false, NULL, NULL, p_block,
 			BOOTCTRL_OFFSET, sizeof(struct boot_ctl));
 	if (ret) {
 		free(p_block);
-		printf("write_bootctl, rw_block write failed\n");
+		printf("write_bootctl, bcb_rw_block write failed\n");
 		return -1;
 	}
 	free(p_block);
@@ -154,12 +155,9 @@ static int write_bootctl(struct boot_ctl *ptbootctl)
 static int init_slotmeta(struct boot_ctl *ptbootctl)
 {
 	int ret = 0;
-
 	if (ptbootctl == NULL)
 		return -1;
-
 	memset(ptbootctl, 0, sizeof(struct boot_ctl));
-
 	ptbootctl->recovery_tryremain = 7;
 	ptbootctl->a_slot_meta[0].priority = 8;
 	ptbootctl->a_slot_meta[0].tryremain = 7;
@@ -174,10 +172,8 @@ static int init_slotmeta(struct boot_ctl *ptbootctl)
 	ptbootctl->magic[3] = 'L';
 
 	ptbootctl->crc = crc32(0, (uint8_t *)ptbootctl + CRC_DATA_OFFSET,
-		sizeof(struct boot_ctl) - CRC_DATA_OFFSET);
-
+			sizeof(struct boot_ctl) - CRC_DATA_OFFSET);
 	ret = write_bootctl(ptbootctl);
-
 	return ret;
 }
 
@@ -282,90 +278,76 @@ static unsigned int slotidx_from_suffix(char *suffix)
 	return slot;
 }
 
-bool is_sotvar(char *cmd)
-{
-	if (!strcmp_l1("has-slot:", cmd) ||
-		!strcmp_l1("slot-successful:", cmd) ||
-		!strcmp_l1("slot-suffixes", cmd) ||
-		!strcmp_l1("current-slot", cmd) ||
-		!strcmp_l1("slot-unbootable:", cmd) ||
-		!strcmp_l1("slot-retry-count:", cmd)) {
-		return true;
-	}
 
-	return false;
-}
-
-int get_slotvar(char *cmd, char *buffer, size_t size)
+int get_slotvar(char *cmd, char *response, size_t chars_left)
 {
 	int ret;
 	struct boot_ctl t_bootctl;
 	memset(&t_bootctl, 0, sizeof(t_bootctl));
 
-	/* these two var no need to read_bootctl */
 	if (!strcmp_l1("has-slot:", cmd)) {
 		char *ptnname = NULL;
 		ptnname = strchr(cmd, ':') + 1;
-		if (!strcmp(ptnname, "system") || !strcmp(ptnname, "boot"))
-			strlcpy(buffer, "yes", size);
+		if (!strcmp(ptnname, "system") || !strcmp(ptnname, "boot")
+			!strcmp(str, "oem") || !strcmp(str, "gapps") ||
+			!strcmp(str, "vbmeta"))
+			strlcpy(response, "yes", chars_left);
 		else
-			strlcpy(buffer, "no", size);
+			strlcpy(response, "no", chars_left);
 		return 0;
 	} else if (!strcmp_l1("slot-suffixes", cmd)) {
-		strlcpy(buffer, "_a,_b", size);
+		strlcpy(response, "_a,_b", chars_left);
 		return 0;
 	}
 
 	ret = read_bootctl(&t_bootctl);
 	if (ret) {
 		error("get_slotvar, read_bootctl failed\n");
-		strlcpy(buffer, "get_slotvar read_bootctl failed", size);
+		strcpy(response, "get_slotvar read_bootctl failed");
 		return -1;
 	}
-
 	if (!strcmp_l1("current-slot", cmd)) {
 		unsigned int slot = slot_find(&t_bootctl);
 		if (slot < SLOT_NUM)
-			strlcpy(buffer, g_slot_suffix[slot], size);
+			strlcpy(response, g_slot_suffix[slot], chars_left);
 		else {
-			strlcpy(buffer, "no valid slot", size);
+			strlcpy(response, "no valid slot", chars_left);
 			return -1;
 		}
 	} else if (!strcmp_l1("slot-successful:", cmd)) {
 		char *suffix = strchr(cmd, ':') + 1;
 		unsigned int slot = slotidx_from_suffix(suffix);
 		if (slot >= SLOT_NUM) {
-			strlcpy(buffer, "no such slot", size);
+			strlcpy(response, "no such slot", chars_left);
 			return -1;
 		} else {
 			bool suc = t_bootctl.a_slot_meta[slot].bootsuc;
-			strlcpy(buffer, suc ? "yes" : "no", size);
+			strlcpy(response, suc ? "yes" : "no", chars_left);
 		}
 	} else if (!strcmp_l1("slot-unbootable:", cmd)) {
 		char *suffix = strchr(cmd, ':') + 1;
 		unsigned int slot = slotidx_from_suffix(suffix);
 		if (slot >= SLOT_NUM) {
-			strlcpy(buffer, "no such slot", size);
+			strlcpy(response, "no such slot", chars_left);
 			return -1;
 		} else {
 			unsigned int pri = t_bootctl.a_slot_meta[slot].priority;
-			strlcpy(buffer, pri ? "no" : "yes", size);
+			strlcpy(response, pri ? "no" : "yes", chars_left);
 		}
 	} else if (!strcmp_l1("slot-retry-count:", cmd)) {
 		char *suffix = strchr(cmd, ':') + 1;
 		unsigned int slot = slotidx_from_suffix(suffix);
 		if (slot >= SLOT_NUM) {
-			strlcpy(buffer, "no such slot", size);
+			strlcpy(response, "no such slot", chars_left);
 			return -1;
-		}
-		else {
+		} else {
 			char str_num[7];
 			sprintf(str_num, "%d",
 				t_bootctl.a_slot_meta[slot].tryremain);
-			strlcpy(buffer, str_num, size);
+			strlcpy(response, str_num, chars_left);
 		}
 	} else {
-		strlcpy(buffer, "no such slot command", size);
+		strlcpy(response, "no such slot command", chars_left);
 		return -1;
 	}
 

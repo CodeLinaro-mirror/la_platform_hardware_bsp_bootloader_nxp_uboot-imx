@@ -24,13 +24,14 @@
 #define RPMBKEY_LENGTH 32
 #define RPMBKEY_FUSE_LEN ((RPMBKEY_LENGTH) + (CAAM_PAD))
 #define RPMBKEY_FUSE_LENW (RPMBKEY_FUSE_LEN / 4)
+#define RPMBKEY_BLOB_LEN ((RPMBKEY_LENGTH) + (CAAM_PAD))
 
 static int mmc_dev_no = -1;
 
 static struct mmc *get_mmc(void) {
 	extern int mmc_get_env_devno(void);
 	struct mmc *mmc;
-	if (mmc_dev_no < 0 && (mmc_dev_no = mmc_get_env_devno()) < 0)
+	if (mmc_dev_no < 0 && (mmc_dev_no = mmc_get_env_dev()) < 0)
 		return NULL;
 	mmc = find_mmc_device(mmc_dev_no);
 	if (!mmc || mmc_init(mmc))
@@ -109,6 +110,177 @@ static int fsl_fuse_write(const uint32_t *buffer, uint32_t length, uint32_t offs
 		);
 }
 
+#ifdef TRUSTY_KEYSLOT_PACKAGE
+static void fill_secure_keyslot_package(struct keyslot_package *kp) {
+
+	memcpy((void*)CAAM_ARB_BASE_ADDR, kp, sizeof(struct keyslot_package));
+
+	/* invalidate the cache to make sure no critical information left in it */
+	memset(kp, 0, sizeof(struct keyslot_package));
+	invalidate_dcache_range(((uint32_t)kp) & 0xffffffc0,
+		(((((uint32_t)kp) + sizeof(struct keyslot_package)) & 0xffffff00) + 0x100));
+}
+
+
+static int read_keyslot_package(struct keyslot_package* kp) {
+	char original_part;
+	int blksz;
+
+	int ret = 0;
+	/* load tee from boot1 of eMMC. */
+	int mmcc = mmc_get_env_dev();
+	struct blk_desc *dev_desc = NULL;
+
+	struct mmc *mmc;
+	mmc = find_mmc_device(mmcc);
+	if (!mmc) {
+		printf("boota: cannot find '%d' mmc device\n", mmcc);
+		return -1;
+	}
+	original_part = mmc->block_dev.hwpart;
+
+	dev_desc = blk_get_dev("mmc", mmcc);
+	if (NULL == dev_desc) {
+		printf("** Block device MMC %d not supported\n", mmcc);
+		goto fail;
+	}
+
+	blksz = dev_desc->blksz;
+	unsigned char* fill = (unsigned char *)memalign(ALIGN_BYTES, blksz);
+
+	/* below was i.MX mmc operation code */
+	if (mmc_init(mmc)) {
+		printf("mmc%d init failed\n", mmcc);
+		goto fail;
+	}
+
+	mmc_switch_part(mmc, TEE_HWPARTITION_ID);
+	if (mmc->block_dev.block_read(dev_desc, TRUSTY_OS_MMC_BLKS,
+		    1, fill) != 1) {
+		printf("Failed to read rpmbkeyblob.");
+	}
+
+	memcpy(kp, fill, sizeof(struct keyslot_package));
+
+	ret = 0;
+
+fail:
+	/* Return to original partition */
+	if (mmc->block_dev.hwpart != original_part) {
+		if (mmc_switch_part(mmc, original_part) != 0)
+			return -1;
+		mmc->block_dev.hwpart = original_part;
+	}
+	return ret;
+}
+
+static int gen_rpmb_key(struct keyslot_package *kp) {
+	char original_part;
+	uint8_t plain_key[RPMBKEY_LENGTH];
+	int blksz;
+
+	kp->rpmb_keyblob_len = RPMBKEY_LEN;
+	strcpy(kp->magic, KEYPACK_MAGIC);
+
+	int ret = 0;
+	/* load tee from boot1 of eMMC. */
+	int mmcc = mmc_get_env_dev();
+	struct blk_desc *dev_desc = NULL;
+
+	struct mmc *mmc;
+	mmc = find_mmc_device(mmcc);
+	if (!mmc) {
+		printf("boota: cannot find '%d' mmc device\n", mmcc);
+		return -1;
+	}
+	original_part = mmc->block_dev.hwpart;
+
+	dev_desc = blk_get_dev("mmc", mmcc);
+	if (NULL == dev_desc) {
+		printf("** Block device MMC %d not supported\n", mmcc);
+		goto fail;
+	}
+
+	blksz = dev_desc->blksz;
+	unsigned char* fill = (unsigned char *)memalign(ALIGN_BYTES, blksz);
+
+	/* below was i.MX mmc operation code */
+	if (mmc_init(mmc)) {
+		printf("mmc%d init failed\n", mmcc);
+		goto fail;
+	}
+
+	/* Switch to the RPMB partition */
+
+	/* use caam hwrng to generate */
+	caam_open();
+
+#ifdef TRUSTY_RPMB_RANDOM_KEY
+	/* 
+	 * Since boot1 is a bit easy to be erase during development
+	 * so that before production stage use full 0 rpmb key
+	 */
+	if (caam_hwrng(plain_key, RPMBKEY_LENGTH)) {
+		ERR("ERROR - caam rng\n");
+		ret = -1;
+		goto fail;
+	}
+#else
+	memset(plain_key, 0, RPMBKEY_LENGTH);
+#endif
+
+	/* generate keyblob and program to fuse */
+	if (caam_gen_blob((uint32_t)plain_key, (uint32_t)(kp->rpmb_keyblob), RPMBKEY_LENGTH)) {
+		ERR("gen rpmb key blb error\n");
+		ret = -1;
+		goto fail;
+	}
+	memcpy(fill, kp, sizeof(struct keyslot_package));
+
+	mmc_switch_part(mmc, TEE_HWPARTITION_ID);
+	if (mmc->block_dev.block_write(dev_desc, TRUSTY_OS_MMC_BLKS,
+		    1, (void *)fill) != 1) {
+		printf("Failed to write rpmbkeyblob.");
+	}
+
+	/* program key to mmc */
+	if (mmc->block_dev.hwpart != MMC_PART_RPMB) {
+		if (mmc_switch_part(mmc, MMC_PART_RPMB) != 0)
+			goto fail;
+		mmc->block_dev.hwpart = MMC_PART_RPMB;
+	}
+	if (mmc_rpmb_set_key(mmc, plain_key)) {
+		ERR("Key already programmed ?\n");
+		ret = -1;
+		goto fail;
+	}
+
+	ret = 0;
+
+fail:
+	/* Return to original partition */
+	if (mmc->block_dev.hwpart != original_part) {
+		if (mmc_switch_part(mmc, original_part) != 0)
+			return -1;
+		mmc->block_dev.hwpart = original_part;
+	}
+	return ret;
+
+}
+
+int init_avbkey(void) {
+	struct keyslot_package kp;
+	read_keyslot_package(&kp);
+	if (strcmp(kp.magic, KEYPACK_MAGIC)) {
+		printf("keyslot package magic error. Will generate new one\n");
+		gen_rpmb_key(&kp);
+	}
+	fill_secure_keyslot_package(&kp);
+	return 0;
+}
+
+#endif
+
 static int rpmb_key(struct mmc *mmc) {
 
 	char original_part;
@@ -120,11 +292,11 @@ static int rpmb_key(struct mmc *mmc) {
 	DEBUGAVB("[rpmb]: set kley\n");
 
 	/* Switch to the RPMB partition */
-	original_part = mmc->part_num;
-	if (mmc->part_num != MMC_PART_RPMB) {
-		if (mmc_switch_part(mmc_dev_no, MMC_PART_RPMB) != 0)
+	original_part = mmc->block_dev.hwpart;
+	if (mmc->block_dev.hwpart != MMC_PART_RPMB) {
+		if (mmc_switch_part(mmc, MMC_PART_RPMB) != 0)
 			return -1;
-		mmc->part_num = MMC_PART_RPMB;
+		mmc->block_dev.hwpart = MMC_PART_RPMB;
 	}
 
 	/* use caam hwrng to generate */
@@ -181,10 +353,10 @@ static int rpmb_key(struct mmc *mmc) {
 
 fail:
 	/* Return to original partition */
-	if (mmc->part_num != original_part) {
-		if (mmc_switch_part(mmc_dev_no, original_part) != 0)
+	if (mmc->block_dev.hwpart != original_part) {
+		if (mmc_switch_part(mmc, original_part) != 0)
 			return -1;
-		mmc->part_num = original_part;
+		mmc->block_dev.hwpart = original_part;
 	}
 	return ret;
 
@@ -221,11 +393,11 @@ static int rpmb_read(struct mmc *mmc, uint8_t *buffer, size_t num_bytes, int64_t
 	s = margin.start;
 
 	/* Switch to the RPMB partition */
-	original_part = mmc->part_num;
-	if (mmc->part_num != MMC_PART_RPMB) {
-		if (mmc_switch_part(mmc_dev_no, MMC_PART_RPMB) != 0)
+	original_part = mmc->block_dev.hwpart;
+	if (mmc->block_dev.hwpart != MMC_PART_RPMB) {
+		if (mmc_switch_part(mmc, MMC_PART_RPMB) != 0)
 			return -1;
-		mmc->part_num = MMC_PART_RPMB;
+		mmc->block_dev.hwpart = MMC_PART_RPMB;
 	}
 
 	/* get rpmb key */
@@ -257,7 +429,7 @@ static int rpmb_read(struct mmc *mmc, uint8_t *buffer, size_t num_bytes, int64_t
 		cnt = blksz - s;
 		if (num_read + cnt > num_bytes)
 			cnt = num_bytes - num_read;
-		VDEBUG("cur: bs=%ld, start=%ld, cnt=%ld bdata=0x%08x\n",
+		VDEBUG("cur: bs=%d, start=%ld, cnt=%ld bdata=0x%p\n",
 				bs, s, cnt, bdata);
 		memcpy(out_buf, bdata + s, cnt);
 		bs++;
@@ -269,10 +441,10 @@ static int rpmb_read(struct mmc *mmc, uint8_t *buffer, size_t num_bytes, int64_t
 
 fail:
 	/* Return to original partition */
-	if (mmc->part_num != original_part) {
-		if (mmc_switch_part(mmc_dev_no, original_part) != 0)
+	if (mmc->block_dev.hwpart != original_part) {
+		if (mmc_switch_part(mmc, original_part) != 0)
 			return -1;
-		mmc->part_num = original_part;
+		mmc->block_dev.hwpart = original_part;
 	}
 	if (bdata != NULL)
 		free(bdata);
@@ -311,11 +483,11 @@ static int rpmb_write(struct mmc *mmc, uint8_t *buffer, size_t num_bytes, int64_
 	s = margin.start;
 
 	/* Switch to the RPMB partition */
-	original_part = mmc->part_num;
-	if (mmc->part_num != MMC_PART_RPMB) {
-		if (mmc_switch_part(mmc_dev_no, MMC_PART_RPMB) != 0)
+	original_part = mmc->block_dev.hwpart;
+	if (mmc->block_dev.hwpart != MMC_PART_RPMB) {
+		if (mmc_switch_part(mmc, MMC_PART_RPMB) != 0)
 			return -1;
-		mmc->part_num = MMC_PART_RPMB;
+		mmc->block_dev.hwpart = MMC_PART_RPMB;
 	}
 
 	/* get rpmb key */
@@ -365,10 +537,10 @@ static int rpmb_write(struct mmc *mmc, uint8_t *buffer, size_t num_bytes, int64_
 
 fail:
 	/* Return to original partition */
-	if (mmc->part_num != original_part) {
-		if (mmc_switch_part(mmc_dev_no, original_part) != 0)
+	if (mmc->block_dev.hwpart != original_part) {
+		if (mmc_switch_part(mmc, original_part) != 0)
 			return -1;
-		mmc->part_num = original_part;
+		mmc->block_dev.hwpart = original_part;
 	}
 	if (bdata != NULL)
 		free(bdata);
@@ -405,7 +577,7 @@ int rbkidx_erase(void) {
 		return -1;
 	memset(rbidx, 0, rbidx_len);
 	*(uint64_t *)rbidx = AVB_RBIDX_INITVAL;
-	for (i = 0; i < AVB_MAX_NUMBER_OF_ROLLBACK_INDEX_SLOTS; i++) {
+	for (i = 0; i < AVB_MAX_NUMBER_OF_ROLLBACK_INDEX_LOCATIONS; i++) {
 		tag = &hdr.rbk_tags[i];
 		tag->flag = AVB_RBIDX_FLAG;
 		tag->offset = offset;
@@ -490,7 +662,7 @@ int avbkey_init(uint8_t *plainkey, uint32_t keylen) {
 		return -1;
 	memset(rbidx, 0, rbidx_len);
 	*(uint64_t *)rbidx = AVB_RBIDX_INITVAL;
-	for (i = 0; i < AVB_MAX_NUMBER_OF_ROLLBACK_INDEX_SLOTS; i++) {
+	for (i = 0; i < AVB_MAX_NUMBER_OF_ROLLBACK_INDEX_LOCATIONS; i++) {
 		tag = &hdr.rbk_tags[i];
 		tag->flag = AVB_RBIDX_FLAG;
 		tag->offset = offset;
@@ -525,6 +697,8 @@ int avbkey_init(uint8_t *plainkey, uint32_t keylen) {
 AvbIOResult fsl_validate_vbmeta_public_key_rpmb(AvbOps* ops,
 					   const uint8_t* public_key_data,
 					   size_t public_key_length,
+					   const uint8_t* public_key_metadata,
+					   size_t public_key_metadata_length,
 					   bool* out_is_trusted) {
 	kblb_hdr_t hdr;
 	kblb_tag_t *pubk;
@@ -609,7 +783,7 @@ AvbIOResult fsl_read_rollback_index_rpmb(AvbOps* ops, size_t rollback_index_slot
 
 	DEBUGAVB("[rpmb] read rollback slot: %zu\n", rollback_index_slot);
 
-	if (rollback_index_slot >= AVB_MAX_NUMBER_OF_ROLLBACK_INDEX_SLOTS)
+	if (rollback_index_slot >= AVB_MAX_NUMBER_OF_ROLLBACK_INDEX_LOCATIONS)
 		return AVB_IO_RESULT_ERROR_IO;
 
 	if ((mmc_dev = get_mmc()) == NULL) {
@@ -676,7 +850,7 @@ AvbIOResult fsl_write_rollback_index_rpmb(AvbOps* ops, size_t rollback_index_slo
 
 	assert(ops != NULL);
 
-	if (rollback_index_slot >= AVB_MAX_NUMBER_OF_ROLLBACK_INDEX_SLOTS)
+	if (rollback_index_slot >= AVB_MAX_NUMBER_OF_ROLLBACK_INDEX_LOCATIONS)
 		return AVB_IO_RESULT_ERROR_IO;
 
 	if ((mmc_dev = get_mmc()) == NULL) {

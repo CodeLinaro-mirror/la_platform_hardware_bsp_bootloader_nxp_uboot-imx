@@ -57,7 +57,7 @@ void caam_open(void);
 //! @param[in] size  	Size in bytes of the data to encrypt.
 //!
 //! @return SUCCESS
-//! @return ERROR_XXX 
+//! @return ERROR_XXX
 ////////////////////////////////////////////////////////////////////////////////
 uint32_t caam_gen_blob(uint32_t plain_data_addr, uint32_t blob_addr, uint32_t size);
 
