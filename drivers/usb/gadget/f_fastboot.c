@@ -8,7 +8,7 @@
  * Copyright 2014 Linaro, Ltd.
  * Rob Herring <robh@kernel.org>
  *
- * Copyright (C) 2016 Freescale Semiconductor, Inc.
+ * Copyright (C) 2015-2016 Freescale Semiconductor, Inc.
  * Copyright 2017 NXP
  *
  * SPDX-License-Identifier:	GPL-2.0+
@@ -17,6 +17,7 @@
 #include <common.h>
 #include <errno.h>
 #include <stdlib.h>
+#include <fastboot.h>
 #include <malloc.h>
 #include <linux/usb/ch9.h>
 #include <linux/usb/gadget.h>
@@ -27,6 +28,14 @@
 #ifdef CONFIG_FASTBOOT_FLASH_MMC_DEV
 #include <fb_mmc.h>
 #endif
+#ifdef CONFIG_FASTBOOT_FLASH_NAND_DEV
+#include <fb_nand.h>
+#endif
+
+#ifdef CONFIG_IMX_TRUSTY_OS
+extern int armv7_init_nonsec(void);
+extern void trusty_os_init(void);
+#endif
 
 #ifdef CONFIG_FSL_FASTBOOT
 #include <fsl_fastboot.h>
@@ -34,7 +43,11 @@
 #include <android_image.h>
 #include <asm/bootm.h>
 #include <nand.h>
-#include <aboot.h>
+#include <part.h>
+#include <sparse_format.h>
+#include <image-sparse.h>
+#include <image.h>
+#include <asm/imx-common/boot_mode.h>
 #ifdef CONFIG_ANDROID_RECOVERY
 #include <recovery.h>
 #endif
@@ -43,7 +56,6 @@
 #ifdef CONFIG_FSL_BOOTCTL
 #include "bootctrl.h"
 #endif
-
 #ifdef CONFIG_BCB_SUPPORT
 #include "bcb.h"
 #endif
@@ -56,11 +68,13 @@
 
 #ifdef CONFIG_FASTBOOT_LOCK
 #include "fastboot_lock_unlock.h"
-#define FASTBOOT_VAR_SECURE "yes"
+#endif
+#define FASTBOOT_VAR_NUM	(24 + 2 * (MAX_PTN))
 #define FASTBOOT_VAR_YES    "yes"
 #define FASTBOOT_VAR_NO     "no"
-#endif
 
+#define ANDROID_GPT_OFFSET         0
+#define ANDROID_GPT_SIZE           0x100000
 #define FASTBOOT_INTERFACE_CLASS	0xff
 #define FASTBOOT_INTERFACE_SUB_CLASS	0x42
 #define FASTBOOT_INTERFACE_PROTOCOL	0x03
@@ -69,10 +83,12 @@
 #define RX_ENDPOINT_MAXIMUM_PACKET_SIZE_1_1  (0x0040)
 #define TX_ENDPOINT_MAXIMUM_PACKET_SIZE      (0x0040)
 
-/* The 64 defined bytes plus \0 */
-#define RESPONSE_LEN	(64 + 1)
-
 #define EP_BUFFER_SIZE			4096
+/*
+ * EP_BUFFER_SIZE must always be an integral multiple of maxpacket size
+ * (64 or 512 or 1024), else we break on certain controllers like DWC3
+ * that expect bulk OUT requests to be divisible by maxpacket size.
+ */
 
 struct f_fastboot {
 	struct usb_function usb_function;
@@ -90,21 +106,18 @@ static inline struct f_fastboot *func_to_fastboot(struct usb_function *f)
 static struct f_fastboot *fastboot_func;
 static unsigned int download_size;
 static unsigned int download_bytes;
-static bool is_high_speed;
 #ifdef CONFIG_SYSTEM_RAMDISK_SUPPORT
 static bool is_recovery_mode;
 #endif
 
-extern int mmc_get_env_devno(void);
-extern int mmc_map_to_kernel_blk(int dev_no);
+static int strcmp_l1(const char *s1, const char *s2);
 
 static struct usb_endpoint_descriptor fs_ep_in = {
 	.bLength            = USB_DT_ENDPOINT_SIZE,
 	.bDescriptorType    = USB_DT_ENDPOINT,
 	.bEndpointAddress   = USB_DIR_IN,
 	.bmAttributes       = USB_ENDPOINT_XFER_BULK,
-	.wMaxPacketSize     = TX_ENDPOINT_MAXIMUM_PACKET_SIZE,
-	.bInterval          = 0x00,
+	.wMaxPacketSize     = cpu_to_le16(64),
 };
 
 static struct usb_endpoint_descriptor fs_ep_out = {
@@ -112,8 +125,15 @@ static struct usb_endpoint_descriptor fs_ep_out = {
 	.bDescriptorType	= USB_DT_ENDPOINT,
 	.bEndpointAddress	= USB_DIR_OUT,
 	.bmAttributes		= USB_ENDPOINT_XFER_BULK,
-	.wMaxPacketSize		= RX_ENDPOINT_MAXIMUM_PACKET_SIZE_1_1,
-	.bInterval		= 0x00,
+	.wMaxPacketSize		= cpu_to_le16(64),
+};
+
+static struct usb_endpoint_descriptor hs_ep_in = {
+	.bLength		= USB_DT_ENDPOINT_SIZE,
+	.bDescriptorType	= USB_DT_ENDPOINT,
+	.bEndpointAddress	= USB_DIR_IN,
+	.bmAttributes		= USB_ENDPOINT_XFER_BULK,
+	.wMaxPacketSize		= cpu_to_le16(512),
 };
 
 static struct usb_endpoint_descriptor hs_ep_out = {
@@ -121,8 +141,7 @@ static struct usb_endpoint_descriptor hs_ep_out = {
 	.bDescriptorType	= USB_DT_ENDPOINT,
 	.bEndpointAddress	= USB_DIR_OUT,
 	.bmAttributes		= USB_ENDPOINT_XFER_BULK,
-	.wMaxPacketSize		= RX_ENDPOINT_MAXIMUM_PACKET_SIZE_2_0,
-	.bInterval		= 0x00,
+	.wMaxPacketSize		= cpu_to_le16(512),
 };
 
 static struct usb_interface_descriptor interface_desc = {
@@ -136,12 +155,27 @@ static struct usb_interface_descriptor interface_desc = {
 	.bInterfaceProtocol	= FASTBOOT_INTERFACE_PROTOCOL,
 };
 
-static struct usb_descriptor_header *fb_runtime_descs[] = {
+static struct usb_descriptor_header *fb_fs_function[] = {
 	(struct usb_descriptor_header *)&interface_desc,
 	(struct usb_descriptor_header *)&fs_ep_in,
+	(struct usb_descriptor_header *)&fs_ep_out,
+};
+
+static struct usb_descriptor_header *fb_hs_function[] = {
+	(struct usb_descriptor_header *)&interface_desc,
+	(struct usb_descriptor_header *)&hs_ep_in,
 	(struct usb_descriptor_header *)&hs_ep_out,
 	NULL,
 };
+
+static struct usb_endpoint_descriptor *
+fb_ep_desc(struct usb_gadget *g, struct usb_endpoint_descriptor *fs,
+	    struct usb_endpoint_descriptor *hs)
+{
+	if (gadget_is_dualspeed(g) && g->speed == USB_SPEED_HIGH)
+		return hs;
+	return fs;
+}
 
 /*
  * static strings, in UTF-8
@@ -165,60 +199,37 @@ static struct usb_gadget_strings *fastboot_strings[] = {
 
 #ifdef CONFIG_FSL_FASTBOOT
 
-
-#ifdef CONFIG_EFI_PARTITION
-#define ANDROID_GPT_OFFSET	    0
-#define ANDROID_GPT_SIZE	    0x10000
+#ifndef TRUSTY_OS_MMC_BLKS
+#define TRUSTY_OS_MMC_BLKS 0x7FF
+#endif
+#ifndef TEE_HWPARTITION_ID
+#define TEE_HWPARTITION_ID 2
 #endif
 
 #define ANDROID_MBR_OFFSET	    0
 #define ANDROID_MBR_SIZE	    0x200
+#ifdef  CONFIG_BOOTLOADER_OFFSET_33K
+#define ANDROID_BOOTLOADER_OFFSET   0x8400
+#else
 #define ANDROID_BOOTLOADER_OFFSET   0x400
+#endif
 #define ANDROID_BOOTLOADER_SIZE	    0xFFC00
 #define ANDROID_KERNEL_OFFSET	    0x100000
 #define ANDROID_KERNEL_SIZE	    0x500000
 #define ANDROID_URAMDISK_OFFSET	    0x600000
 #define ANDROID_URAMDISK_SIZE	    0x100000
 
-
-
 #define MMC_SATA_BLOCK_SIZE 512
 #define FASTBOOT_FBPARTS_ENV_MAX_LEN 1024
+/* To support the Android-style naming of flash */
+#define MAX_PTN		    32
 
-/*pentry index internally*/
+
 enum {
-	PTN_MBR_GPT_INDEX = 0,
+	PTN_GPT_INDEX = 0,
+	PTN_TEE_INDEX,
 	PTN_BOOTLOADER_INDEX,
-#ifndef CONFIG_EFI_PARTITION
-#ifdef CONFIG_BRILLO_SUPPORT
-	PTN_BOOT_A_INDEX,
-	PTN_BOOT_B_INDEX,
-	PTN_SYSTEM_A_INDEX,
-	PTN_SYSTEM_B_INDEX,
-	PTN_ODM_A_INDEX,
-	PTN_ODM_B_INDEX,
-#ifdef CONFIG_AVB_SUPPORT
-	PTN_VBMETA_A_INDEX,
-	PTN_VBMETA_B_INDEX,
-#endif /* CONFIG_AVB_SUPPORT */
-#else /* CONFIG_BRILLO_SUPPORT */
-	PTN_KERNEL_INDEX,
-	PTN_URAMDISK_INDEX,
-	PTN_SYSTEM_INDEX,
-	PTN_RECOVERY_INDEX,
-#ifdef CONFIG_FASTBOOT_LOCK
-	PTN_PRDATA_INDEX,
-#endif /* CONFIG_FASTBOOT_LOCK */
-#endif /* CONFIG_BRILLO_SUPPORT */
-	PTN_DATA_INDEX,
-	PTN_MISC_INDEX,
-#ifdef CONFIG_FASTBOOT_LOCK
-	PTN_FBMISC_INDEX,
-#endif /* CONFIG_FASTBOOT_LOCK */
-#endif /* CONFIG_EFI_PARTITION */
-	MAX_PTN_NUM = 32
 };
-
 static unsigned int download_bytes_unpadded;
 
 static struct cmd_fastboot_interface interface = {
@@ -437,11 +448,11 @@ static int write_to_ptn(struct fastboot_ptentry *ptn)
 			   transfer_buffer should already be aligned */
 			if (interface.nand_block_size) {
 				if (0 == nand_curr_device) {
-					nand_info_t *nand;
+					struct mtd_info *nand;
 					unsigned long off;
 					unsigned int ok_start;
 
-					nand = &nand_info[nand_curr_device];
+					nand = nand_info[nand_curr_device];
 
 					printf("\nDevice %d bad blocks:\n",
 					       nand_curr_device);
@@ -743,33 +754,19 @@ static int saveenv_to_ptn(struct fastboot_ptentry *ptn, char *err_string)
 	return ret;
 }
 
-static char result_str[RESPONSE_LEN];
-
-void fastboot_fail(const char *s)
-{
-	strncpy(result_str, "FAIL\0", 5);
-	strncat(result_str, s, RESPONSE_LEN - 4 - 1);
-}
-
-void fastboot_okay(const char *s)
-{
-	strncpy(result_str, "OKAY\0", 5);
-	strncat(result_str, s, RESPONSE_LEN - 4 - 1);
-}
-
 #if defined(CONFIG_FASTBOOT_STORAGE_NAND)
 
-static void process_flash_nand(const char *cmdbuf, char *response)
+static void process_flash_nand(const char *cmdbuf)
 {
 	if (download_bytes) {
 		struct fastboot_ptentry *ptn;
 
 		ptn = fastboot_flash_find_ptn(cmdbuf);
 		if (ptn == 0) {
-			sprintf(response, "FAILpartition does not exist");
+			fastboot_fail("partition does not exist");
 		} else if ((download_bytes > ptn->length) &&
 			   !(ptn->flags & FASTBOOT_PTENTRY_FLAGS_WRITE_ENV)) {
-			sprintf(response, "FAILimage too large for partition");
+			fastboot_fail("image too large for partition");
 			/* TODO : Improve check for yaffs write */
 		} else {
 			/* Check if this is not really a flash write
@@ -781,31 +778,31 @@ static void process_flash_nand(const char *cmdbuf, char *response)
 				if (saveenv_to_ptn(ptn, &err_string[0])) {
 					printf("savenv '%s' failed : %s\n",
 						ptn->name, err_string);
-					sprintf(response, "FAIL%s", err_string);
+					fastboot_fail(err_string);
 				} else {
 					printf("partition '%s' saveenv-ed\n", ptn->name);
-					sprintf(response, "OKAY");
+					fastboot_okay("");
 				}
 			} else {
 				/* Normal case */
 				if (write_to_ptn(ptn)) {
 					printf("flashing '%s' failed\n", ptn->name);
-					sprintf(response, "FAILfailed to flash partition");
+					fastboot_fail("failed to flash partition");
 				} else {
 					printf("partition '%s' flashed\n", ptn->name);
-					sprintf(response, "OKAY");
+					fastboot_okay("");
 				}
 			}
 		}
 	} else {
-		sprintf(response, "FAILno image downloaded");
+		fastboot_fail("no image downloaded");
 	}
 
 }
 #endif
 
 #if defined(CONFIG_FASTBOOT_STORAGE_SATA)
-static void process_flash_sata(const char *cmdbuf, char *response)
+static void process_flash_sata(const char *cmdbuf)
 {
 	if (download_bytes) {
 		struct fastboot_ptentry *ptn;
@@ -813,22 +810,22 @@ static void process_flash_sata(const char *cmdbuf, char *response)
 		/* Next is the partition name */
 		ptn = fastboot_flash_find_ptn(cmdbuf);
 		if (ptn == NULL) {
-			sprintf(response, "FAILpartition does not exist");
+			fastboot_fail("partition does not exist");
 		} else if ((download_bytes >
 			   ptn->length * MMC_SATA_BLOCK_SIZE) &&
 				!(ptn->flags & FASTBOOT_PTENTRY_FLAGS_WRITE_ENV)) {
 			printf("Image too large for the partition\n");
-			sprintf(response, "FAILimage too large for partition");
+			fastboot_fail("image too large for partition");
 		} else if (ptn->flags & FASTBOOT_PTENTRY_FLAGS_WRITE_ENV) {
 			/* Since the response can only be 64 bytes,
 			   there is no point in having a large error message. */
 			char err_string[32];
 			if (saveenv_to_ptn(ptn, &err_string[0])) {
 				printf("savenv '%s' failed : %s\n", ptn->name, err_string);
-				sprintf(response, "FAIL%s", err_string);
+				fastboot_fail(err_string);
 			} else {
 				printf("partition '%s' saveenv-ed\n", ptn->name);
-				sprintf(response, "OKAY");
+				fastboot_okay("");
 			}
 		} else {
 			unsigned int temp;
@@ -842,21 +839,20 @@ static void process_flash_sata(const char *cmdbuf, char *response)
 			sprintf(sata_write, "sata write 0x%x 0x%x 0x%x",
 				(unsigned int)interface.transfer_buffer,
 				ptn->start,
-				temp)
+				temp);
 
 			if (run_command(sata_write, 0)) {
 				printf("Writing '%s' FAILED!\n",
 					 ptn->name);
-				sprintf(response,
-				       "FAIL: Write partition");
+				fastboot_fail("Write partition failed");
 			} else {
 				printf("Writing '%s' DONE!\n",
 					ptn->name);
-				sprintf(response, "OKAY");
+				fastboot_okay("");
 			}
 		}
 	} else {
-		sprintf(response, "FAILno image downloaded");
+		fastboot_fail("no image downloaded");
 	}
 
 }
@@ -865,26 +861,24 @@ static void process_flash_sata(const char *cmdbuf, char *response)
 #if defined(CONFIG_FASTBOOT_STORAGE_MMC)
 static int is_raw_partition(struct fastboot_ptentry *ptn)
 {
-#ifdef CONFIG_BRILLO_SUPPORT
+#ifdef CONFIG_ANDROID_AB_SUPPORT
 	if (ptn && (!strncmp(ptn->name, FASTBOOT_PARTITION_BOOTLOADER,
-		strlen(FASTBOOT_PARTITION_BOOTLOADER)) ||
-		!strncmp(ptn->name, FASTBOOT_PARTITION_GPT,
-		strlen(FASTBOOT_PARTITION_GPT)) ||
-		!strncmp(ptn->name, FASTBOOT_PARTITION_BOOT_A,
-		strlen(FASTBOOT_PARTITION_BOOT_A)) ||
-		!strncmp(ptn->name, FASTBOOT_PARTITION_BOOT_B,
-		strlen(FASTBOOT_PARTITION_BOOT_B)) ||
+			strlen(FASTBOOT_PARTITION_BOOTLOADER)) ||
+			!strncmp(ptn->name, FASTBOOT_PARTITION_GPT,
+			strlen(FASTBOOT_PARTITION_GPT)) ||
+			!strncmp(ptn->name, FASTBOOT_PARTITION_BOOT_A,
+			strlen(FASTBOOT_PARTITION_BOOT_A)) ||
+			!strncmp(ptn->name, FASTBOOT_PARTITION_BOOT_B,
+			strlen(FASTBOOT_PARTITION_BOOT_B)) ||
 #ifdef CONFIG_FASTBOOT_LOCK
-		!strncmp(ptn->name, FASTBOOT_PARTITION_FBMISC,
-		strlen(FASTBOOT_PARTITION_FBMISC)) ||
+			!strncmp(ptn->name, FASTBOOT_PARTITION_FBMISC,
+			strlen(FASTBOOT_PARTITION_FBMISC)) ||
 #endif
-		!strncmp(ptn->name, FASTBOOT_PARTITION_MISC,
-		strlen(FASTBOOT_PARTITION_MISC)))) {
+			!strncmp(ptn->name, FASTBOOT_PARTITION_MISC,
+			strlen(FASTBOOT_PARTITION_MISC)))) {
 #else
-	if (ptn && (!strncmp(ptn->name, FASTBOOT_PARTITION_BOOTLOADER,
+	 if (ptn && (!strncmp(ptn->name, FASTBOOT_PARTITION_BOOTLOADER,
 		strlen(FASTBOOT_PARTITION_BOOTLOADER)) ||
-		!strncmp(ptn->name, FASTBOOT_PARTITION_MBR,
-		strlen(FASTBOOT_PARTITION_MBR)) ||
 		!strncmp(ptn->name, FASTBOOT_PARTITION_BOOT,
 		strlen(FASTBOOT_PARTITION_BOOT)) ||
 #ifdef CONFIG_FASTBOOT_LOCK
@@ -894,32 +888,71 @@ static int is_raw_partition(struct fastboot_ptentry *ptn)
 		!strncmp(ptn->name, FASTBOOT_PARTITION_MISC,
 		strlen(FASTBOOT_PARTITION_MISC)))) {
 #endif
-		printf("raw partition for %s\n", ptn->name);
+		printf("support sparse flash partition for %s\n", ptn->name);
 		return 1;
 	 } else
-		 return 0;
+		return 0;
 }
 
-static int strcmp_l1(const char *s1, const char *s2)
+static lbaint_t mmc_sparse_write(struct sparse_storage *info,
+		lbaint_t blk, lbaint_t blkcnt, const void *buffer)
 {
-	if (!s1 || !s2)
-		return -1;
-	return strncmp(s1, s2, strlen(s1));
+#define SPARSE_FILL_BUF_SIZE (2 * 1024 * 1024)
+
+	struct blk_desc *dev_desc = (struct blk_desc *)info->priv;
+	ulong ret = 0;
+	void *data;
+	int fill_buf_num_blks, cnt;
+
+	if ((unsigned long)buffer & (CONFIG_SYS_CACHELINE_SIZE - 1)) {
+
+		fill_buf_num_blks = SPARSE_FILL_BUF_SIZE / info->blksz;
+
+		data = memalign(CONFIG_SYS_CACHELINE_SIZE, fill_buf_num_blks * info->blksz);
+		
+		while (blkcnt) {
+
+			if (blkcnt > fill_buf_num_blks)
+				cnt = fill_buf_num_blks;
+			else
+				cnt = blkcnt;
+
+			memcpy(data, buffer, cnt * info->blksz);
+
+			ret += blk_dwrite(dev_desc, blk, cnt, data);
+
+			blk += cnt;
+			blkcnt -= cnt;
+			buffer = (void *)((unsigned long)buffer + cnt * info->blksz);
+			
+		}
+
+		free(data);
+	} else {
+		ret = blk_dwrite(dev_desc, blk, blkcnt, buffer);
+	}
+	
+	return ret;
 }
 
-static void process_flash_mmc(const char *cmdbuf, char *response)
+static lbaint_t mmc_sparse_reserve(struct sparse_storage *info,
+		lbaint_t blk, lbaint_t blkcnt)
+{
+	return blkcnt;
+}
+
+static void process_flash_mmc(const char *cmdbuf)
 {
 	if (download_bytes) {
 		struct fastboot_ptentry *ptn;
-
 #ifdef CONFIG_AVB_SUPPORT
 		if (!strcmp_l1(FASTBOOT_PARTITION_AVBKEY, cmdbuf)) {
 			printf("pubkey len %d\n", download_bytes);
 			if (avbkey_init(interface.transfer_buffer, download_bytes) != 0) {
-				sprintf(response, "FAIL: Write partition");
+				fastboot_fail("fail to Write partition");
 			} else {
 				printf("init 'avbkey' DONE!\n");
-				sprintf(response, "OKAY");
+				fastboot_okay("OKAY");
 			}
 			return;
 		}
@@ -928,22 +961,22 @@ static void process_flash_mmc(const char *cmdbuf, char *response)
 		/* Next is the partition name */
 		ptn = fastboot_flash_find_ptn(cmdbuf);
 		if (ptn == NULL) {
-			sprintf(response, "FAILpartition does not exist");
+			fastboot_fail("partition does not exist");
 		} else if ((download_bytes >
 			   ptn->length * MMC_SATA_BLOCK_SIZE) &&
 				!(ptn->flags & FASTBOOT_PTENTRY_FLAGS_WRITE_ENV)) {
 			printf("Image too large for the partition\n");
-			sprintf(response, "FAILimage too large for partition");
+			fastboot_fail("image too large for partition");
 		} else if (ptn->flags & FASTBOOT_PTENTRY_FLAGS_WRITE_ENV) {
 			/* Since the response can only be 64 bytes,
 			   there is no point in having a large error message. */
 			char err_string[32];
 			if (saveenv_to_ptn(ptn, &err_string[0])) {
 				printf("savenv '%s' failed : %s\n", ptn->name, err_string);
-				sprintf(response, "FAIL%s", err_string);
+				fastboot_fail(err_string);
 			} else {
 				printf("partition '%s' saveenv-ed\n", ptn->name);
-				sprintf(response, "OKAY");
+				fastboot_okay("");
 			}
 		} else {
 			unsigned int temp;
@@ -966,8 +999,10 @@ static void process_flash_mmc(const char *cmdbuf, char *response)
 				is_sparse_image(interface.transfer_buffer)) {
 				int mmc_no = 0;
 				struct mmc *mmc;
-				block_dev_desc_t *dev_desc;
+				struct blk_desc *dev_desc;
 				disk_partition_t info;
+				struct sparse_storage sparse;
+				
 				mmc_no = fastboot_devinfo.dev_id;
 
 				printf("sparse flash target is MMC:%d\n", mmc_no);
@@ -975,14 +1010,14 @@ static void process_flash_mmc(const char *cmdbuf, char *response)
 				if (mmc && mmc_init(mmc))
 					printf("MMC card init failed!\n");
 
-				dev_desc = get_dev("mmc", mmc_no);
-				if (NULL == dev_desc) {
+				dev_desc = blk_get_dev("mmc", mmc_no);
+				if (!dev_desc || dev_desc->type == DEV_TYPE_UNKNOWN) {
 					printf("** Block device MMC %d not supported\n",
 						mmc_no);
 					return;
 				}
 
-				if (get_partition_info(dev_desc,
+				if (part_get_info(dev_desc,
 			       ptn->partition_index, &info)) {
 					printf("Bad partition index:%d for partition:%s\n",
 					ptn->partition_index, ptn->name);
@@ -991,9 +1026,19 @@ static void process_flash_mmc(const char *cmdbuf, char *response)
 
 				printf("writing to partition '%s' for sparse, buffer size %d\n",
 						ptn->name, download_bytes);
-				write_sparse_image(dev_desc, &info, ptn->name,
-						interface.transfer_buffer, download_bytes);
-				strcpy(response, result_str);
+
+				sparse.blksz = info.blksz;
+				sparse.start = info.start;
+				sparse.size = info.size;
+				sparse.write = mmc_sparse_write;
+				sparse.reserve = mmc_sparse_reserve;
+				printf("Flashing sparse image at offset " LBAFU "\n",
+				       sparse.start);
+
+				sparse.priv = dev_desc;
+				write_sparse_image(&sparse, ptn->name, interface.transfer_buffer,
+						   download_bytes);
+
 			} else {
 				/* block count */
 				temp = (download_bytes +
@@ -1009,19 +1054,18 @@ static void process_flash_mmc(const char *cmdbuf, char *response)
 
 				mmcret = run_command(mmc_dev, 0);
 				if (mmcret)
-					sprintf(response, "FAIL:Init of MMC card");
+					fastboot_fail("Init of MMC card failed");
 				else
-					sprintf(response, "OKAY");
+					fastboot_okay("");
 
 				printf("Writing '%s'\n", ptn->name);
 				if (run_command(mmc_write, 0)) {
 					printf("Writing '%s' FAILED!\n", ptn->name);
-					sprintf(response, "FAIL: Write partition");
+					fastboot_fail("Write partition failed");
 				} else {
 					printf("Writing '%s' DONE!\n", ptn->name);
-					sprintf(response, "OKAY");
+					fastboot_okay("");
 				}
-
 				if (strncmp(ptn->name, "gpt", 3) == 0) {
 					/* will force scan the device,
 					   so dev_desc can be re-inited
@@ -1031,9 +1075,10 @@ static void process_flash_mmc(const char *cmdbuf, char *response)
 			}
 		}
 	} else {
-		sprintf(response, "FAILno image downloaded");
+		fastboot_fail("no image downloaded");
 	}
 }
+
 #endif
 
 #if defined(CONFIG_FASTBOOT_STORAGE_MMC)
@@ -1042,7 +1087,7 @@ static void process_erase_mmc(const char *cmdbuf, char *response)
 	int mmc_no = 0;
 	lbaint_t blks, blks_start, blks_size, grp_size;
 	struct mmc *mmc;
-	block_dev_desc_t *dev_desc;
+	struct blk_desc *dev_desc;
 	struct fastboot_ptentry *ptn;
 	disk_partition_t info;
 
@@ -1056,10 +1101,12 @@ static void process_erase_mmc(const char *cmdbuf, char *response)
 	printf("erase target is MMC:%d\n", mmc_no);
 
 	mmc = find_mmc_device(mmc_no);
-	if (mmc && mmc_init(mmc))
+	if ((mmc == NULL) || mmc_init(mmc)) {
 		printf("MMC card init failed!\n");
+		return;
+	}
 
-	dev_desc = get_dev("mmc", mmc_no);
+	dev_desc = blk_get_dev("mmc", mmc_no);
 	if (NULL == dev_desc) {
 		printf("Block device MMC %d not supported\n",
 			mmc_no);
@@ -1067,7 +1114,7 @@ static void process_erase_mmc(const char *cmdbuf, char *response)
 		return;
 	}
 
-	if (get_partition_info(dev_desc,
+	if (part_get_info(dev_desc,
 				ptn->partition_index, &info)) {
 		printf("Bad partition index:%d for partition:%s\n",
 		ptn->partition_index, ptn->name);
@@ -1087,9 +1134,9 @@ static void process_erase_mmc(const char *cmdbuf, char *response)
 	printf("Erasing blocks " LBAFU " to " LBAFU " due to alignment\n",
 	       blks_start, blks_start + blks_size);
 
-	blks = dev_desc->block_erase(dev_desc->dev, blks_start, blks_size);
+	blks = dev_desc->block_erase(dev_desc, blks_start, blks_size);
 	if (blks != blks_size) {
-		printf("failed erasing from device %d", dev_desc->dev);
+		printf("failed erasing from device %d", dev_desc->devnum);
 		sprintf(response, "FAILerasing of MMC card");
 		return;
 	}
@@ -1108,15 +1155,14 @@ static void process_erase_sata(const char *cmdbuf, char *response)
     return;
 }
 #endif
-
 #if defined(CONFIG_FASTBOOT_STORAGE_NAND)
-static void process_erase_nand(const char *cmdbuf, char *response)
+static int process_erase_nand(const char *cmdbuf, char *response)
 {
 	struct fastboot_ptentry *ptn;
 
 	ptn = fastboot_flash_find_ptn(cmdbuf);
-	if ((ptn == NULL) || (ptn->flags & FASTBOOT_PTENTRY_FLAGS_UNERASEABLE)) {
-		sprintf(response, "FAILpartition does not exist or uneraseable");
+	if (ptn == NULL ||  (ptn->flags & FASTBOOT_PTENTRY_FLAGS_UNERASEABLE)) {
+		fastboot_fail("partition does not exist");
 	} else {
 		int status, repeat, repeat_max;
 
@@ -1159,11 +1205,10 @@ static void process_erase_nand(const char *cmdbuf, char *response)
 		}
 
 		if (status) {
-			sprintf(response,
-				   "FAILfailed to erase partition");
+			fastboot_fail("failed to erase partition");
 		} else {
 			printf("partition '%s' erased\n", ptn->name);
-			sprintf(response, "OKAY");
+			fastboot_okay("");
 		}
 	}
 	return;
@@ -1197,29 +1242,28 @@ static void rx_process_erase(const char *cmdbuf, char *response)
 	}
 }
 
-static void rx_process_flash(const char *cmdbuf, char *response)
+static void rx_process_flash(const char *cmdbuf)
 {
 	switch (fastboot_devinfo.type) {
 #if defined(CONFIG_FASTBOOT_STORAGE_SATA)
 	case DEV_SATA:
-		process_flash_sata(cmdbuf, response);
+		process_flash_sata(cmdbuf);
 		break;
 #endif
 #if defined(CONFIG_FASTBOOT_STORAGE_MMC)
 	case DEV_MMC:
-		process_flash_mmc(cmdbuf, response);
+		process_flash_mmc(cmdbuf);
 		break;
 #endif
 #if defined(CONFIG_FASTBOOT_STORAGE_NAND)
 	case DEV_NAND:
-		process_flash_nand(cmdbuf, response);
+		process_flash_nand(cmdbuf);
 		break;
 #endif
 	default:
 		printf("Not support flash command for current device %d\n",
 			fastboot_devinfo.type);
-		sprintf(response,
-			   "FAILfailed to flash device");
+		fastboot_fail("failed to flash device");
 		break;
 	}
 }
@@ -1229,39 +1273,20 @@ static void parameters_setup(void)
 {
 	interface.nand_block_size = 0;
 #if defined(CONFIG_FASTBOOT_STORAGE_NAND)
-	nand_info_t *nand = &nand_info[0];
+	struct mtd_info *nand = nand_info[0];
 	if (nand)
 		interface.nand_block_size = nand->writesize;
 #endif
 	interface.transfer_buffer =
-				(unsigned char *)CONFIG_USB_FASTBOOT_BUF_ADDR;
+				(unsigned char *)CONFIG_FASTBOOT_BUF_ADDR;
 	interface.transfer_buffer_size =
-				CONFIG_USB_FASTBOOT_BUF_SIZE;
+				CONFIG_FASTBOOT_BUF_SIZE;
 }
 
-static struct fastboot_ptentry g_ptable[MAX_PTN_NUM];
-static unsigned int g_pcount;
+struct fastboot_ptentry g_ptable[MAX_PTN];
+unsigned int g_pcount;
 struct fastboot_device_info fastboot_devinfo;
 
-/*
-   Get mmc control number from passed string, eg, "mmc1" mean device 1. Only
-   support "mmc0" to "mmc9" currently. It will be treated as device 0 for
-   other string.
-*/
-static int _fastboot_get_mmc_no(char *env_str)
-{
-	int digit = 0;
-	unsigned char a;
-
-	if (env_str && (strlen(env_str) >= 4) &&
-	    !strncmp(env_str, "mmc", 3)) {
-		a = env_str[3];
-		if (a >= '0' && a <= '9')
-			digit = a - '0';
-	}
-
-	return digit;
-}
 static int _fastboot_setup_dev(void)
 {
 	char *fastboot_env;
@@ -1274,11 +1299,10 @@ static int _fastboot_setup_dev(void)
 		} else if (!strcmp(fastboot_env, "nand")) {
 			fastboot_devinfo.type = DEV_NAND;
 			fastboot_devinfo.dev_id = 0;
+#if defined(CONFIG_FASTBOOT_STORAGE_MMC)
 		} else if (!strncmp(fastboot_env, "mmc", 3)) {
 			fastboot_devinfo.type = DEV_MMC;
-			fastboot_devinfo.dev_id = _fastboot_get_mmc_no(fastboot_env);
-#ifdef CONFIG_BCB_SUPPORT
-			set_mmc_id(fastboot_devinfo.dev_id);
+			fastboot_devinfo.dev_id = mmc_get_env_dev();
 #endif
 		}
 	} else {
@@ -1300,48 +1324,39 @@ static int _fastboot_parts_add_ptable_entry(int ptable_index,
 				      int mmc_partition_index,
 				      const char *name,
 				      const char *fstype,
-				      block_dev_desc_t *dev_desc,
+				      struct blk_desc *dev_desc,
 				      struct fastboot_ptentry *ptable)
 {
 	disk_partition_t info;
 
-	if (get_partition_info(dev_desc,
+	if (part_get_info(dev_desc,
 			       mmc_dos_partition_index, &info)) {
-		/* if part_index exceeds using efi
-		 * fail silently */
-#ifndef CONFIG_EFI_PARTITION
-		printf("%s, Bad partition index:%d for partition:%s\n",
-		       __func__, mmc_dos_partition_index, name);
-#endif
+		debug("Bad partition index:%d for partition:%s\n",
+		       mmc_dos_partition_index, name);
 		return -1;
 	}
-
 	ptable[ptable_index].start = info.start;
 	ptable[ptable_index].length = info.size;
 	ptable[ptable_index].partition_id = mmc_partition_index;
 	ptable[ptable_index].partition_index = mmc_dos_partition_index;
-
-#ifdef CONFIG_EFI_PARTITION
 	strcpy(ptable[ptable_index].name, (const char *)info.name);
-	strcpy(ptable[ptable_index].fstype, (const char *)info.type);
-#else
-	strcpy(ptable[ptable_index].name, name);
-	strcpy(ptable[ptable_index].fstype, "emmc");
-#endif
-	/* For EFI partition, the fs type is from get_partition_info_efi.
-         * But The function does not parse type_guid, just hard code to
-         * "U-Boot", so we hard code here */
-	if (!strcmp(ptable[ptable_index].name, "userdata") ||
-	    !strcmp(ptable[ptable_index].name, "system_a") ||
-	    !strcmp(ptable[ptable_index].name, "system_b") ||
-	    !strcmp(ptable[ptable_index].name, "system")) {
-                strcpy(ptable[ptable_index].fstype, "ext4");
-        }
 
 #ifdef CONFIG_PARTITION_UUIDS
 	strcpy(ptable[ptable_index].uuid, (const char *)info.uuid);
 #endif
-
+#ifdef CONFIG_ANDROID_AB_SUPPORT
+	if (!strcmp((const char *)info.name, FASTBOOT_PARTITION_SYSTEM_A) ||
+		!strcmp((const char *)info.name, FASTBOOT_PARTITION_SYSTEM_B) ||
+		!strcmp((const char *)info.name, FASTBOOT_PARTITION_DATA))
+#else
+	if (!strcmp((const char *)info.name, FASTBOOT_PARTITION_SYSTEM) ||
+		!strcmp((const char *)info.name, FASTBOOT_PARTITION_DATA) ||
+		!strcmp((const char *)info.name, FASTBOOT_PARTITION_DEVICE) ||
+		!strcmp((const char *)info.name, FASTBOOT_PARTITION_CACHE))
+#endif
+		strcpy(ptable[ptable_index].fstype, "ext4");
+	else
+		strcpy(ptable[ptable_index].fstype, "emmc");
 	return 0;
 }
 
@@ -1358,8 +1373,8 @@ static int _fastboot_parts_load_from_ptable(void)
     int user_partition = FASTBOOT_MMC_NONE_PARTITION_ID;
 
 	struct mmc *mmc;
-	block_dev_desc_t *dev_desc;
-	struct fastboot_ptentry ptable[MAX_PTN_NUM];
+	struct blk_desc *dev_desc;
+	struct fastboot_ptentry ptable[MAX_PTN];
 
 	/* sata case in env */
 	if (fastboot_devinfo.type == DEV_SATA) {
@@ -1387,8 +1402,8 @@ static int _fastboot_parts_load_from_ptable(void)
 		if (mmc && mmc_init(mmc))
 			printf("MMC card init failed!\n");
 
-		dev_desc = get_dev("mmc", mmc_no);
-		if (NULL == dev_desc) {
+		dev_desc = blk_get_dev("mmc", mmc_no);
+		if (!dev_desc || dev_desc->type == DEV_TYPE_UNKNOWN) {
 			printf("** Block device MMC %d not supported\n",
 				mmc_no);
 			return -1;
@@ -1406,21 +1421,19 @@ static int _fastboot_parts_load_from_ptable(void)
 	}
 
 	memset((char *)ptable, 0,
-		    sizeof(struct fastboot_ptentry) * (MAX_PTN_NUM));
-
-#ifdef CONFIG_EFI_PARTITION
+		    sizeof(struct fastboot_ptentry) * (MAX_PTN));
 	/* GPT */
-	strcpy(ptable[PTN_MBR_GPT_INDEX].name, FASTBOOT_PARTITION_GPT);
-	ptable[PTN_MBR_GPT_INDEX].start = ANDROID_GPT_OFFSET / dev_desc->blksz;
-	ptable[PTN_MBR_GPT_INDEX].length = ANDROID_GPT_SIZE / dev_desc->blksz;
-#else
-	/* MBR */
-	strcpy(ptable[PTN_MBR_GPT_INDEX].name, FASTBOOT_PARTITION_MBR);
-	ptable[PTN_MBR_GPT_INDEX].start = ANDROID_MBR_OFFSET / dev_desc->blksz;
-	ptable[PTN_MBR_GPT_INDEX].length = ANDROID_MBR_SIZE / dev_desc->blksz;
-#endif
-	ptable[PTN_MBR_GPT_INDEX].partition_id = user_partition;
-	ptable[PTN_MBR_GPT_INDEX].flags = FASTBOOT_PTENTRY_FLAGS_UNERASEABLE;
+	strcpy(ptable[PTN_GPT_INDEX].name, FASTBOOT_PARTITION_GPT);
+	ptable[PTN_GPT_INDEX].start = ANDROID_GPT_OFFSET / dev_desc->blksz;
+	ptable[PTN_GPT_INDEX].length = ANDROID_GPT_SIZE  / dev_desc->blksz;
+	ptable[PTN_GPT_INDEX].partition_id = user_partition;
+	ptable[PTN_GPT_INDEX].flags = FASTBOOT_PTENTRY_FLAGS_UNERASEABLE;
+
+	/* Trusty OS */
+	strcpy(ptable[PTN_TEE_INDEX].name, FASTBOOT_PARTITION_TEE);
+	ptable[PTN_TEE_INDEX].start = 0;
+	ptable[PTN_TEE_INDEX].length = TRUSTY_OS_MMC_BLKS;
+	ptable[PTN_TEE_INDEX].partition_id = TEE_HWPARTITION_ID;
 
 	/* Bootloader */
 	strcpy(ptable[PTN_BOOTLOADER_INDEX].name, FASTBOOT_PARTITION_BOOTLOADER);
@@ -1431,154 +1444,21 @@ static int _fastboot_parts_load_from_ptable(void)
 	ptable[PTN_BOOTLOADER_INDEX].partition_id = boot_partition;
 	ptable[PTN_BOOTLOADER_INDEX].flags = FASTBOOT_PTENTRY_FLAGS_UNERASEABLE;
 
-#ifdef CONFIG_EFI_PARTITION
-
 	int tbl_idx;
 	int part_idx = 1;
 	int ret;
-	for (tbl_idx = 2; tbl_idx < MAX_PTN_NUM; tbl_idx++) {
+	for (tbl_idx = PTN_BOOTLOADER_INDEX + 1; tbl_idx < MAX_PTN; tbl_idx++) {
 		ret = _fastboot_parts_add_ptable_entry(tbl_idx,
-					 part_idx++,
-					 user_partition,
-					 NULL,
-					 NULL,
-					 dev_desc, ptable);
-
+				part_idx++,
+				user_partition,
+				NULL,
+				NULL,
+				dev_desc, ptable);
 		if (ret)
 			break;
 	}
-
-#else /* CONFIG_EFI_PARTITION */
-
-#ifdef CONFIG_BRILLO_SUPPORT
-
-	_fastboot_parts_add_ptable_entry(PTN_BOOT_A_INDEX,
-					 CONFIG_ANDROID_BOOT_PARTITION_MMC,
-					 user_partition,
-					 FASTBOOT_PARTITION_BOOT_A,
-					 FASTBOOT_PARTITION_BOOT_FS,
-					 dev_desc, ptable);
-
-	_fastboot_parts_add_ptable_entry(PTN_BOOT_B_INDEX,
-					 CONFIG_ANDROID_BOOT_B_PARTITION_MMC,
-					 user_partition,
-					 FASTBOOT_PARTITION_BOOT_B,
-					FASTBOOT_PARTITION_BOOT_FS,
-					 dev_desc, ptable);
-
-
-	_fastboot_parts_add_ptable_entry(PTN_SYSTEM_A_INDEX,
-					 CONFIG_ANDROID_SYSTEM_PARTITION_MMC,
-					 user_partition,
-					 FASTBOOT_PARTITION_SYSTEM_A,
-					 FASTBOOT_PARTITION_SYSTEM_FS,
-					 dev_desc, ptable);
-
-	_fastboot_parts_add_ptable_entry(PTN_SYSTEM_B_INDEX,
-					 CONFIG_ANDROID_SYSTEM_B_PARTITION_MMC,
-					 user_partition,
-					 FASTBOOT_PARTITION_SYSTEM_B,
-					 FASTBOOT_PARTITION_SYSTEM_FS,
-					 dev_desc, ptable);
-
-	_fastboot_parts_add_ptable_entry(PTN_MISC_INDEX,
-					 CONFIG_ANDROID_MISC_PARTITION_MMC,
-					 user_partition,
-					 FASTBOOT_PARTITION_MISC,
-					 FASTBOOT_PARTITION_MISC_FS,
-					 dev_desc, ptable);
-
-	_fastboot_parts_add_ptable_entry(PTN_DATA_INDEX,
-					 CONFIG_ANDROID_DATA_PARTITION_MMC,
-					 user_partition,
-					 FASTBOOT_PARTITION_DATA,
-					 FASTBOOT_PARTITION_DATA_FS,
-					 dev_desc, ptable);
-
-#ifdef CONFIG_FASTBOOT_LOCK
-	_fastboot_parts_add_ptable_entry(PTN_FBMISC_INDEX,
-					 CONFIG_ANDROID_FBMISC_PARTITION_MMC,
-					 user_partition,
-					 FASTBOOT_PARTITION_FBMISC,
-					 FASTBOOT_PARTITION_FBMISC_FS,
-					 dev_desc, ptable);
-#endif /* CONFIG_FASTBOOT_LOCK */
-
-#ifdef CONFIG_AVB_SUPPORT
-	_fastboot_parts_add_ptable_entry(PTN_VBMETA_A_INDEX,
-					 CONFIG_ANDROID_VBMETA_A_PARTITION_MMC,
-					 user_partition,
-					 FASTBOOT_PARTITION_VBMETA_A,
-					 FASTBOOT_PARTITION_VBMETA_FS,
-					 dev_desc, ptable);
-
-	_fastboot_parts_add_ptable_entry(PTN_VBMETA_B_INDEX,
-					 CONFIG_ANDROID_VBMETA_B_PARTITION_MMC,
-					 user_partition,
-					 FASTBOOT_PARTITION_VBMETA_B,
-					 FASTBOOT_PARTITION_VBMETA_FS,
-					 dev_desc, ptable);
-#endif /* CONFIG_AVB_SUPPORT */
-
-#else /* CONFIG_BRILLO_SUPPORT */
-	_fastboot_parts_add_ptable_entry(PTN_KERNEL_INDEX,
-					 CONFIG_ANDROID_BOOT_PARTITION_MMC,
-					 user_partition,
-					 FASTBOOT_PARTITION_BOOT,
-					 FASTBOOT_PARTITION_BOOT_FS,
-					 dev_desc, ptable);
-
-	_fastboot_parts_add_ptable_entry(PTN_RECOVERY_INDEX,
-					 CONFIG_ANDROID_RECOVERY_PARTITION_MMC,
-					 user_partition,
-					 FASTBOOT_PARTITION_RECOVERY,
-					 FASTBOOT_PARTITION_RECOVERY_FS,
-					 dev_desc, ptable);
-
-	_fastboot_parts_add_ptable_entry(PTN_SYSTEM_INDEX,
-					 CONFIG_ANDROID_SYSTEM_PARTITION_MMC,
-					 user_partition,
-					 FASTBOOT_PARTITION_SYSTEM,
-					 FASTBOOT_PARTITION_SYSTEM_FS,
-					 dev_desc, ptable);
-
-	_fastboot_parts_add_ptable_entry(PTN_DATA_INDEX,
-					 CONFIG_ANDROID_DATA_PARTITION_MMC,
-					 user_partition,
-					 FASTBOOT_PARTITION_DATA,
-					 FASTBOOT_PARTITION_DATA_FS,
-					 dev_desc, ptable);
-
-	_fastboot_parts_add_ptable_entry(PTN_MISC_INDEX,
-					 CONFIG_ANDROID_MISC_PARTITION_MMC,
-					 user_partition,
-					 FASTBOOT_PARTITION_MISC,
-					 FASTBOOT_PARTITION_MISC_FS,
-					 dev_desc, ptable);
-
-#ifdef CONFIG_FASTBOOT_LOCK
-	_fastboot_parts_add_ptable_entry(PTN_FBMISC_INDEX,
-					 CONFIG_ANDROID_FBMISC_PARTITION_MMC,
-					 user_partition,
-					 FASTBOOT_PARTITION_FBMISC,
-					 FASTBOOT_PARTITION_FBMISC_FS,
-					 dev_desc, ptable);
-
-	_fastboot_parts_add_ptable_entry(PTN_PRDATA_INDEX,
-					 CONFIG_ANDROID_PRDATA_PARTITION_MMC,
-					 user_partition,
-					 FASTBOOT_PARTITION_PRDATA,
-					 FASTBOOT_PARTITION_PRDATA_FS,
-					 dev_desc, ptable);
-#endif /* CONFIG_FASTBOOT_LOCK */
-#endif /* CONFIG_BRILLO_SUPPORT */
-
-#endif /* CONFIG_EFI_PARTITION */
-
-	for (i = 0; i < MAX_PTN_NUM; i++) {
-		if(ptable[i].length != 0)
-			fastboot_flash_add_ptn(&ptable[i]);
-	}
+	for (i = 0; i <= part_idx; i++)
+		fastboot_flash_add_ptn(&ptable[i]);
 
 	return 0;
 }
@@ -1761,9 +1641,8 @@ static void _fastboot_load_partitions(void)
  * Android style flash utilties */
 void fastboot_flash_add_ptn(struct fastboot_ptentry *ptn)
 {
-	if (g_pcount < MAX_PTN_NUM) {
-		memcpy(g_ptable + g_pcount, ptn,
-		       sizeof(struct fastboot_ptentry));
+	if (g_pcount < MAX_PTN) {
+		memcpy(g_ptable + g_pcount, ptn, sizeof(struct fastboot_ptentry));
 		g_pcount++;
 	}
 }
@@ -1774,8 +1653,7 @@ void fastboot_flash_dump_ptn(void)
 	for (n = 0; n < g_pcount; n++) {
 		struct fastboot_ptentry *ptn = g_ptable + n;
 		printf("idx %d, ptn %d name='%s' start=%d len=%d\n",
-		       n, ptn->partition_index, ptn->name,
-		       ptn->start, ptn->length);
+			n, ptn->partition_index, ptn->name, ptn->start, ptn->length);
 	}
 }
 
@@ -1797,6 +1675,16 @@ struct fastboot_ptentry *fastboot_flash_find_ptn(const char *name)
 	return 0;
 }
 
+int fastboot_flash_find_index(const char *name)
+{
+	struct fastboot_ptentry *ptentry = fastboot_flash_find_ptn(name);
+	if (ptentry == NULL) {
+		printf("cannot get the partion info for %s\n",name);
+		return -1;
+	}
+	return ptentry->partition_index;
+}
+
 struct fastboot_ptentry *fastboot_flash_get_ptn(unsigned int n)
 {
 	if (n < g_pcount)
@@ -1810,17 +1698,163 @@ unsigned int fastboot_flash_get_ptn_count(void)
 	return g_pcount;
 }
 
-/*
- * CPU and board-specific fastboot initializations.  Aliased function
- * signals caller to move on
- */
-static void __def_fastboot_setup(void)
+#ifdef CONFIG_FSL_FASTBOOT
+void board_fastboot_setup(void)
 {
-	/*do nothing here*/
+#if defined(CONFIG_FASTBOOT_STORAGE_MMC)
+	static char boot_dev_part[32];
+	u32 dev_no;
+#endif
+	switch (get_boot_device()) {
+#if defined(CONFIG_FASTBOOT_STORAGE_MMC)
+	case SD1_BOOT:
+	case SD2_BOOT:
+	case SD3_BOOT:
+	case SD4_BOOT:
+	case MMC1_BOOT:
+	case MMC2_BOOT:
+	case MMC3_BOOT:
+	case MMC4_BOOT:
+		dev_no = mmc_get_env_dev();
+		sprintf(boot_dev_part,"mmc%d",dev_no);
+		if (!getenv("fastboot_dev"))
+			setenv("fastboot_dev", boot_dev_part);
+		sprintf(boot_dev_part, "boota mmc%d", dev_no);
+		if (!getenv("bootcmd"))
+			setenv("bootcmd", boot_dev_part);
+		break;
+#endif /*CONFIG_FASTBOOT_STORAGE_MMC*/
+#if defined(CONFIG_FASTBOOT_STORAGE_NAND)
+	case NAND_BOOT:
+		if (!getenv("fastboot_dev"))
+			setenv("fastboot_dev", "nand");
+		if (!getenv("fbparts"))
+			setenv("fbparts", ANDROID_FASTBOOT_NAND_PARTS);
+		if (!getenv("bootcmd"))
+			setenv("bootcmd",
+				"nand read ${loadaddr} ${boot_nand_offset} "
+				"${boot_nand_size};boota ${loadaddr}");
+		break;
+#endif /*CONFIG_FASTBOOT_STORAGE_NAND*/
+	default:
+		printf("unsupported boot devices\n");
+		break;
+	}
 }
-void board_fastboot_setup(void) \
-	__attribute__((weak, alias("__def_fastboot_setup")));
 
+#ifdef CONFIG_ANDROID_RECOVERY
+void board_recovery_setup(void)
+{
+#if defined(CONFIG_FASTBOOT_STORAGE_MMC)
+	static char boot_dev_part[32];
+	u32 dev_no;
+#endif
+	int bootdev = get_boot_device();
+	switch (bootdev) {
+#if defined(CONFIG_FASTBOOT_STORAGE_MMC)
+	case SD1_BOOT:
+	case SD2_BOOT:
+	case SD3_BOOT:
+	case SD4_BOOT:
+	case MMC1_BOOT:
+	case MMC2_BOOT:
+	case MMC3_BOOT:
+	case MMC4_BOOT:
+		dev_no = mmc_get_env_dev();
+		sprintf(boot_dev_part,"boota mmc%d recovery",dev_no);
+		if (!getenv("bootcmd_android_recovery"))
+			setenv("bootcmd_android_recovery", boot_dev_part);
+		break;
+#endif /*CONFIG_FASTBOOT_STORAGE_MMC*/
+#if defined(CONFIG_FASTBOOT_STORAGE_NAND)
+	case NAND_BOOT:
+		if (!getenv("bootcmd_android_recovery"))
+			setenv("bootcmd_android_recovery",
+				"nand read ${loadaddr} ${recovery_nand_offset} "
+				"${recovery_nand_size};boota ${loadaddr}");
+		break;
+#endif /*CONFIG_FASTBOOT_STORAGE_NAND*/
+	default:
+		printf("Unsupported bootup device for recovery: dev: %d\n",
+			bootdev);
+		return;
+	}
+
+	printf("setup env for recovery..\n");
+	setenv("bootcmd", "run bootcmd_android_recovery");
+}
+#endif /*CONFIG_ANDROID_RECOVERY*/
+#endif /*CONFIG_FSL_FASTBOOT*/
+
+#if defined(CONFIG_AVB_SUPPORT) && defined(CONFIG_MMC)
+static AvbABOps fsl_avb_ab_ops = {
+	.read_ab_metadata = fsl_read_ab_metadata,
+	.write_ab_metadata = fsl_write_ab_metadata,
+	.ops = NULL
+};
+
+static AvbOps fsl_avb_ops = {
+	.ab_ops = &fsl_avb_ab_ops,
+	.read_from_partition = fsl_read_from_partition_multi,
+	.write_to_partition = fsl_write_to_partition,
+	.validate_vbmeta_public_key = fsl_validate_vbmeta_public_key_rpmb,
+	.read_rollback_index = fsl_read_rollback_index_rpmb,
+	.write_rollback_index = fsl_write_rollback_index_rpmb,
+	.read_is_device_unlocked = fsl_read_is_device_unlocked,
+	.get_unique_guid_for_partition = fsl_get_unique_guid_for_partition
+};
+#endif
+
+#ifdef CONFIG_IMX_TRUSTY_OS
+void tee_setup(void)
+{
+	/* load tee from boot1 of eMMC. */
+	int mmcc = mmc_get_env_dev();
+	struct blk_desc *dev_desc = NULL;
+
+	struct mmc *mmc;
+	mmc = find_mmc_device(mmcc);
+	if (!mmc) {
+	            printf("boota: cannot find '%d' mmc device\n", mmcc);
+		            goto fail;
+	}
+
+	dev_desc = blk_get_dev("mmc", mmcc);
+	if (NULL == dev_desc) {
+	            printf("** Block device MMC %d not supported\n", mmcc);
+		            goto fail;
+	}
+
+	/* below was i.MX mmc operation code */
+	if (mmc_init(mmc)) {
+	            printf("mmc%d init failed\n", mmcc);
+		            goto fail;
+	}
+
+	struct fastboot_ptentry *tee_pte;
+	char *tee_ptn = FASTBOOT_PARTITION_TEE;
+	tee_pte = fastboot_flash_find_ptn(tee_ptn);
+	mmc_switch_part(mmc, TEE_HWPARTITION_ID);
+	if (!tee_pte) {
+		printf("boota: cannot find tee partition!\n");
+	}
+
+	if (mmc->block_dev.block_read(dev_desc, tee_pte->start,
+		    tee_pte->length, (void *)TRUSTY_OS_ENTRY) < 0) {
+		printf("Failed to load tee.");
+	}
+	mmc_switch_part(mmc, FASTBOOT_MMC_USER_PARTITION_ID);
+
+#ifdef NON_SECURE_FASTBOOT
+	armv7_init_nonsec();
+	trusty_os_init();
+#endif
+
+fail:
+	return;
+
+}
+#endif
 
 void fastboot_setup(void)
 {
@@ -1837,17 +1871,21 @@ void fastboot_setup(void)
 	/*get the fastboot dev*/
 	_fastboot_setup_dev();
 
+
 	/*load partitions information for the fastboot dev*/
 	_fastboot_load_partitions();
 
 	parameters_setup();
+#ifdef CONFIG_AVB_SUPPORT
+	fsl_avb_ab_ops.ops = &fsl_avb_ops;
+#endif
 }
 
 /* Write the bcb with fastboot bootloader commands */
 static void enable_fastboot_command(void)
 {
-	char fastboot_command[32];
-	memcpy(fastboot_command, FASTBOOT_BCB_CMD, 32);
+	char fastboot_command[32] = {0};
+	strncpy(fastboot_command, FASTBOOT_BCB_CMD, 31);
 	bcb_write_command(fastboot_command);
 }
 
@@ -1857,14 +1895,12 @@ static FbBootMode fastboot_get_bootmode(void)
 	int ret = 0;
 	int boot_mode = BOOTMODE_NORMAL;
 	char command[32];
-
 #ifdef CONFIG_ANDROID_RECOVERY
 	if(is_recovery_key_pressing()) {
 		boot_mode = BOOTMODE_RECOVERY_KEY_PRESSED;
 		return boot_mode;
 	}
 #endif
-
 	ret = bcb_read_command(command);
 	if (ret < 0) {
 		printf("read command failed\n");
@@ -1882,7 +1918,6 @@ static FbBootMode fastboot_get_bootmode(void)
 		boot_mode = BOOTMODE_RECOVERY_BCB_CMD;
 	}
 #endif
-
 	return boot_mode;
 }
 
@@ -1903,7 +1938,7 @@ static void fastboot_setup_system_boot_args(const char *slot)
 	if(ptentry != NULL) {
 		char bootargs_3rd[ANDR_BOOT_ARGS_SIZE];
 #if defined(CONFIG_FASTBOOT_STORAGE_MMC)
-		u32 dev_no = mmc_map_to_kernel_blk(mmc_get_env_devno());
+		u32 dev_no = mmc_map_to_kernel_blk(mmc_get_env_dev());
 		sprintf(bootargs_3rd, "skip_initramfs root=/dev/mmcblk%dp%d",
 				dev_no,
 				ptentry->partition_index);
@@ -1913,8 +1948,6 @@ static void fastboot_setup_system_boot_args(const char *slot)
 	}
 }
 #endif
-
-
 /* export to lib_arm/board.c */
 void fastboot_run_bootmode(void)
 {
@@ -1926,7 +1959,7 @@ void fastboot_run_bootmode(void)
 #ifdef CONFIG_SYSTEM_RAMDISK_SUPPORT
 		is_recovery_mode = false;
 #endif
-		run_command("fastboot", 0);
+		run_command("fastboot 0", 0);
 		break;
 #ifdef CONFIG_ANDROID_RECOVERY
 	case BOOTMODE_RECOVERY_BCB_CMD:
@@ -1987,20 +2020,6 @@ bootimg_print_image_hdr(struct andr_img_hdr *hdr)
 static struct andr_img_hdr boothdr __aligned(ARCH_DMA_MINALIGN);
 
 #if defined(CONFIG_AVB_SUPPORT) && defined(CONFIG_MMC)
-static AvbABOps fsl_avb_ab_ops = {
-	.ops = {
-		.read_from_partition = fsl_read_from_partition_multi,
-		.write_to_partition = fsl_write_to_partition,
-		.validate_vbmeta_public_key = fsl_validate_vbmeta_public_key_rpmb,
-		.read_rollback_index = fsl_read_rollback_index_rpmb,
-		.write_rollback_index = fsl_write_rollback_index_rpmb,
-		.read_is_device_unlocked = fsl_read_is_device_unlocked,
-		.get_unique_guid_for_partition = fsl_get_unique_guid_for_partition
-	},
-	.read_ab_metadata = fsl_read_ab_metadata,
-	.write_ab_metadata = fsl_write_ab_metadata
-};
-
 /* we can use avb to verify Trusty if we want */
 const char *requested_partitions[] = {"boot", 0};
 
@@ -2014,7 +2033,6 @@ int do_boota(cmd_tbl_t *cmdtp, int flag, int argc, char * const argv[]) {
 	AvbABFlowResult avb_result;
 	AvbSlotVerifyData *avb_out_data;
 	AvbPartitionData *avb_loadpart;
-	AvbOps fsl_avb_ops = fsl_avb_ab_ops.ops;
 
 #ifdef CONFIG_FASTBOOT_LOCK
 	/* check lock state */
@@ -2024,8 +2042,9 @@ int do_boota(cmd_tbl_t *cmdtp, int flag, int argc, char * const argv[]) {
 		fastboot_set_lock_stat(FASTBOOT_LOCK);
 		lock_status = FASTBOOT_LOCK;
 	}
+	bool allow_fail = (lock_status == FASTBOOT_UNLOCK ? true : false);
 	/* if in lock state, do avb verify */
-	avb_result = avb_ab_flow(&fsl_avb_ab_ops, requested_partitions, &avb_out_data);
+	avb_result = avb_ab_flow(&fsl_avb_ab_ops, requested_partitions, allow_fail, &avb_out_data);
 	if (avb_result == AVB_AB_FLOW_RESULT_OK) {
 		assert(avb_out_data != NULL);
 		/* load the first partition */
@@ -2039,7 +2058,9 @@ int do_boota(cmd_tbl_t *cmdtp, int flag, int argc, char * const argv[]) {
 			goto fail;
 		}
 		printf(" verify OK, boot '%s%s'\n", avb_loadpart->partition_name, avb_out_data->ab_suffix);
-		setenv("bootargs_sec", avb_out_data->cmdline);
+		char bootargs_sec[2048];
+		sprintf(bootargs_sec, "androidboot.slot_suffix=%s %s", avb_out_data->ab_suffix, avb_out_data->cmdline);
+		setenv("bootargs_sec", bootargs_sec);
 #ifdef CONFIG_SYSTEM_RAMDISK_SUPPORT
 		if(!is_recovery_mode)
 			fastboot_setup_system_boot_args(avb_out_data->ab_suffix);
@@ -2155,7 +2176,7 @@ fail:
 	if (avb_out_data != NULL)
 		avb_slot_verify_data_free(avb_out_data);
 
-	return run_command("fastboot", 0);
+	return run_command("fastboot 0", 0);
 }
 
 U_BOOT_CMD(
@@ -2172,6 +2193,7 @@ int do_boota(cmd_tbl_t *cmdtp, int flag, int argc, char * const argv[])
 	int mmcc = -1;
 	struct andr_img_hdr *hdr = &boothdr;
     ulong image_size;
+	bool check_image_arm64 =  false;
 #ifdef CONFIG_SECURE_BOOT
 #define IVT_SIZE 0x20
 #define CSF_PAD_SIZE CONFIG_CSF_SIZE
@@ -2194,11 +2216,11 @@ int do_boota(cmd_tbl_t *cmdtp, int flag, int argc, char * const argv[])
 	else
 		addr = simple_strtoul(argv[1], NULL, 16);
 
-
 	if (argc > 2)
 		ptn = argv[2];
+
 #ifdef CONFIG_FSL_BOOTCTL
-	else {
+	else  {
 slot_select:
 		ptn = select_slot();
 		if (ptn == NULL) {
@@ -2214,12 +2236,13 @@ use_given_ptn:
 		printf("use slot %s\n", ptn);
 	}
 #endif
+
 	if (mmcc != -1) {
 #ifdef CONFIG_MMC
 		struct fastboot_ptentry *pte;
 		struct mmc *mmc;
 		disk_partition_t info;
-		block_dev_desc_t *dev_desc = NULL;
+		struct blk_desc *dev_desc = NULL;
 		unsigned sector;
 		unsigned bootimg_sectors;
 
@@ -2235,8 +2258,8 @@ use_given_ptn:
 			printf("boota: cannot find '%d' mmc device\n", mmcc);
 			goto fail;
 		}
-		dev_desc = get_dev("mmc", mmcc);
-		if (NULL == dev_desc) {
+		dev_desc = blk_get_dev("mmc", mmcc);
+		if (!dev_desc || dev_desc->type == DEV_TYPE_UNKNOWN) {
 			printf("** Block device MMC %d not supported\n", mmcc);
 			goto fail;
 		}
@@ -2253,7 +2276,7 @@ use_given_ptn:
 			goto fail;
 		}
 
-		if (mmc->block_dev.block_read(mmcc, pte->start,
+		if (mmc->block_dev.block_read(dev_desc, pte->start,
 					      1, (void *)hdr) < 0) {
 			printf("boota: mmc failed to read bootimg header\n");
 			goto fail;
@@ -2283,7 +2306,7 @@ use_given_ptn:
 			ALIGN(IVT_SIZE + CSF_PAD_SIZE, 512)/512;
 #endif
 
-		if (mmc->block_dev.block_read(mmcc, pte->start,
+		if (mmc->block_dev.block_read(dev_desc, pte->start,
 					bootimg_sectors,
 					(void *)load_addr) < 0) {
 			printf("boota: mmc failed to read kernel\n");
@@ -2291,12 +2314,12 @@ use_given_ptn:
 		}
 		/* flush cache after read */
 		flush_cache((ulong)load_addr, bootimg_sectors * 512); /* FIXME */
-
+		check_image_arm64  = image_arm64((void *)(load_addr + hdr->page_size));
 		addr = load_addr;
-
 #ifdef CONFIG_FASTBOOT_LOCK
 		int verifyresult = -1;
 #endif
+
 #ifdef CONFIG_SECURE_BOOT
 		extern uint32_t authenticate_image(uint32_t ddr_start,
 				uint32_t image_size);
@@ -2308,8 +2331,7 @@ use_given_ptn:
 #endif
 		} else {
 			printf("Authenticate image Fail, Please check\n\n");
-
-		/* For Android if the verify not passed we continue the boot process */
+			/* For Android if the verify not passed we continue the boot process */
 #ifdef CONFIG_FASTBOOT_LOCK
 #ifndef CONFIG_ANDROID_SUPPORT
 			return 1;
@@ -2318,39 +2340,49 @@ use_given_ptn:
 #endif
 		}
 #endif /*CONFIG_SECURE_BOOT*/
-
 #ifdef CONFIG_FASTBOOT_LOCK
-		if (fastboot_get_lock_stat() == FASTBOOT_LOCK_ERROR) {
-		    printf("In boota get fastboot lock status error. Set lock status\n");
-		    fastboot_set_lock_stat(FASTBOOT_LOCK);
+		int lock_status = fastboot_get_lock_stat();
+		if (lock_status == FASTBOOT_LOCK_ERROR) {
+			printf("In boota get fastboot lock status error. Set lock status\n");
+			fastboot_set_lock_stat(FASTBOOT_LOCK);
 		}
 		display_lock(fastboot_get_lock_stat(), verifyresult);
 #endif
 
-
 		sector = pte->start + (hdr->page_size / 512);
+		if (check_image_arm64) {
+			if (mmc->block_dev.block_read(dev_desc, sector,
+								(hdr->kernel_size / 512) + 1,
+								(void *)hdr->kernel_addr) < 0) {
+				printf("boota: mmc failed to read kernel\n");
+				goto fail;
+			}
+			flush_cache((ulong)hdr->kernel_addr, hdr->kernel_size);
+			android_image_get_kernel(hdr, 0, NULL, NULL);
+			addr = hdr->kernel_addr;
+		}
 		sector += ALIGN(hdr->kernel_size, hdr->page_size) / 512;
-		if (mmc->block_dev.block_read(mmcc, sector,
+		if (mmc->block_dev.block_read(dev_desc, sector,
 						(hdr->ramdisk_size / 512) + 1,
 						(void *)hdr->ramdisk_addr) < 0) {
 			printf("boota: mmc failed to read ramdisk\n");
 			goto fail;
 		}
 		/* flush cache after read */
-		flush_cache((ulong)hdr->ramdisk_addr, hdr->ramdisk_size); /* FIXME */
+		flush_cache((ulong)hdr->ramdisk_addr, ((hdr->ramdisk_size / 512) + 1) * 512); /* FIXME */
 
 #ifdef CONFIG_OF_LIBFDT
 		/* load the dtb file */
 		if (hdr->second_size && hdr->second_addr) {
 			sector += ALIGN(hdr->ramdisk_size, hdr->page_size) / 512;
-			if (mmc->block_dev.block_read(mmcc, sector,
+			if (mmc->block_dev.block_read(dev_desc, sector,
 						(hdr->second_size / 512) + 1,
 						(void *)hdr->second_addr) < 0) {
 				printf("boota: mmc failed to dtb\n");
 				goto fail;
 			}
 			/* flush cache after read */
-			flush_cache((ulong)hdr->second_addr, hdr->second_size); /* FIXME */
+			flush_cache((ulong)hdr->second_addr, ((hdr->second_size / 512) + 1) * 512); /* FIXME */
 		}
 #endif /*CONFIG_OF_LIBFDT*/
 
@@ -2448,33 +2480,38 @@ use_given_ptn:
 	char boot_addr_start[12];
 	char ramdisk_addr[25];
 	char fdt_addr[12];
-
-	char *bootm_args[] = { "bootm", boot_addr_start, ramdisk_addr, fdt_addr};
+	char *boot_args[] = { NULL, boot_addr_start, ramdisk_addr, fdt_addr};
+	if (check_image_arm64)
+		boot_args[0] = "booti";
+	else
+		boot_args[0] = "bootm";
 
 	sprintf(boot_addr_start, "0x%lx", addr);
 	sprintf(ramdisk_addr, "0x%x:0x%x", hdr->ramdisk_addr, hdr->ramdisk_size);
 	sprintf(fdt_addr, "0x%x", hdr->second_addr);
-
-	do_bootm(NULL, 0, 4, bootm_args);
-
+	if (check_image_arm64) {
+#ifdef CONFIG_CMD_BOOTI
+		do_booti(NULL, 0, 4, boot_args);
+#else
+		debug("please enable CONFIG_CMD_BOOTI when kernel are Image");
+#endif
+	} else {
+		do_bootm(NULL, 0, 4, boot_args);
+	}
 	/* This only happens if image is somehow faulty so we start over */
 	do_reset(NULL, 0, 0, NULL);
 
 	return 1;
 
 fail:
-
 #if defined(CONFIG_FSL_BOOTCTL)
 	if (argc > 2)
 		return -1;
-
 	if (0 == strcmp(ptn, "recovery")) {
 		printf("boot recovery partition failed\n");
 		return -1;
 	}
-
 	printf("invalid slot %s\n", ptn);
-
 	int ret = 0;
 	ret = invalid_curslot();
 	if (ret == 0) {
@@ -2483,14 +2520,11 @@ fail:
 		ptn = "recovery";
 		goto use_given_ptn;
 	}
-
 #elif defined(CONFIG_FSL_FASTBOOT)
-	return run_command("fastboot", 0);
-#else
+	return run_command("fastboot 0", 0);
+#else /*! CONFIG_FSL_FASTBOOT*/
 	return -1;
-
-#endif
-
+#endif /*! CONFIG_FSL_FASTBOOT*/
 }
 
 U_BOOT_CMD(
@@ -2510,6 +2544,21 @@ U_BOOT_CMD(
 #endif
 
 static void rx_handler_command(struct usb_ep *ep, struct usb_request *req);
+
+
+static char *fb_response_str;
+
+void fastboot_fail(const char *reason)
+{
+	strncpy(fb_response_str, "FAIL\0", 5);
+	strncat(fb_response_str, reason, FASTBOOT_RESPONSE_LEN - 4 - 1);
+}
+
+void fastboot_okay(const char *reason)
+{
+	strncpy(fb_response_str, "OKAY\0", 5);
+	strncat(fb_response_str, reason, FASTBOOT_RESPONSE_LEN - 4 - 1);
+}
 
 static void fastboot_complete(struct usb_ep *ep, struct usb_request *req)
 {
@@ -2548,7 +2597,15 @@ static int fastboot_bind(struct usb_configuration *c, struct usb_function *f)
 		return -ENODEV;
 	f_fb->out_ep->driver_data = c->cdev;
 
-	hs_ep_out.bEndpointAddress = fs_ep_out.bEndpointAddress;
+	f->descriptors = fb_fs_function;
+
+	if (gadget_is_dualspeed(gadget)) {
+		/* Assume endpoint addresses are the same for both speeds */
+		hs_ep_in.bEndpointAddress = fs_ep_in.bEndpointAddress;
+		hs_ep_out.bEndpointAddress = fs_ep_out.bEndpointAddress;
+		/* copy HS descriptors */
+		f->hs_descriptors = fb_hs_function;
+	}
 
 	s = getenv("serial#");
 	if (s)
@@ -2607,18 +2664,13 @@ static int fastboot_set_alt(struct usb_function *f,
 	struct usb_composite_dev *cdev = f->config->cdev;
 	struct usb_gadget *gadget = cdev->gadget;
 	struct f_fastboot *f_fb = func_to_fastboot(f);
+	const struct usb_endpoint_descriptor *d;
 
 	debug("%s: func: %s intf: %d alt: %d\n",
 	      __func__, f->name, interface, alt);
 
-	/* make sure we don't enable the ep twice */
-	if (gadget->speed == USB_SPEED_HIGH) {
-		ret = usb_ep_enable(f_fb->out_ep, &hs_ep_out);
-		is_high_speed = true;
-	} else {
-		ret = usb_ep_enable(f_fb->out_ep, &fs_ep_out);
-		is_high_speed = false;
-	}
+	d = fb_ep_desc(gadget, &fs_ep_out, &hs_ep_out);
+	ret = usb_ep_enable(f_fb->out_ep, d);
 	if (ret) {
 		puts("failed to enable out ep\n");
 		return ret;
@@ -2632,7 +2684,8 @@ static int fastboot_set_alt(struct usb_function *f,
 	}
 	f_fb->out_req->complete = rx_handler_command;
 
-	ret = usb_ep_enable(f_fb->in_ep, &fs_ep_in);
+	d = fb_ep_desc(gadget, &fs_ep_in, &hs_ep_in);
+	ret = usb_ep_enable(f_fb->in_ep, d);
 	if (ret) {
 		puts("failed to enable in ep\n");
 		goto err;
@@ -2673,7 +2726,6 @@ static int fastboot_add(struct usb_configuration *c)
 	}
 
 	f_fb->usb_function.name = "f_fastboot";
-	f_fb->usb_function.hs_descriptors = fb_runtime_descs;
 	f_fb->usb_function.bind = fastboot_bind;
 	f_fb->usb_function.unbind = fastboot_unbind;
 	f_fb->usb_function.set_alt = fastboot_set_alt;
@@ -2697,6 +2749,9 @@ static int fastboot_tx_write(const char *buffer, unsigned int buffer_size)
 
 	memcpy(in_req->buf, buffer, buffer_size);
 	in_req->length = buffer_size;
+
+	usb_ep_dequeue(fastboot_func->in_ep, in_req);
+
 	ret = usb_ep_queue(fastboot_func->in_ep, in_req, 0);
 	if (ret)
 		printf("Error %d on queue\n", ret);
@@ -2713,27 +2768,44 @@ static void compl_do_reset(struct usb_ep *ep, struct usb_request *req)
 	do_reset(NULL, 0, 0, NULL);
 }
 
+int __weak fb_set_reboot_flag(void)
+{
+	return -ENOSYS;
+}
+
 static void cb_reboot(struct usb_ep *ep, struct usb_request *req)
 {
+	char *cmd = req->buf;
+	if (!strcmp_l1("reboot-bootloader", cmd)) {
+		if (fb_set_reboot_flag()) {
+			fastboot_tx_write_str("FAILCannot set reboot flag");
+			return;
+		}
+	}
 	fastboot_func->in_req->complete = compl_do_reset;
 	fastboot_tx_write_str("OKAY");
 }
 
-static int get_block_size(void)
+static int strcmp_l1(const char *s1, const char *s2)
 {
-	int mmc_no = 0;
-	block_dev_desc_t *dev_desc;
-	mmc_no = fastboot_devinfo.dev_id;
-
-	dev_desc = get_dev("mmc", mmc_no);
-	if (NULL == dev_desc) {
-		printf("** Block device MMC %d not supported\n",
-			mmc_no);
-		return 0;
-	}
-	return dev_desc->blksz;
+	if (!s1 || !s2)
+		return -1;
+	return strncmp(s1, s2, strlen(s1));
 }
 
+bool is_slotvar(char *cmd)
+{
+	assert(cmd != NULL);
+	if (!strcmp_l1("has-slot:", cmd) ||
+		!strcmp_l1("slot-successful:", cmd) ||
+		!strcmp_l1("slot-count", cmd) ||
+		!strcmp_l1("slot-suffixes", cmd) ||
+		!strcmp_l1("current-slot", cmd) ||
+		!strcmp_l1("slot-unbootable:", cmd) ||
+		!strcmp_l1("slot-retry-count:", cmd))
+			return true;
+	return false;
+}
 
 static char *get_serial(void)
 {
@@ -2741,8 +2813,7 @@ static char *get_serial(void)
 	struct tag_serialnr serialnr;
 	static char serial[32];
 	get_board_serial(&serialnr);
-	sprintf(serial, "%08x%08x", serialnr.high,	serialnr.low);
-
+	sprintf(serial, "%08x%08x", serialnr.high,      serialnr.low);
 	return serial;
 #else
 	return NULL;
@@ -2757,51 +2828,101 @@ static char *get_serial(void)
 #define VARIANT_NAME "NXP i.MX"
 #endif
 
-static void cb_getvar(struct usb_ep *ep, struct usb_request *req)
-{
-	char *cmd = req->buf;
-	char response[RESPONSE_LEN];
-	const char *s;
-	size_t chars_left;
-
-	strcpy(response, "OKAY");
-	chars_left = sizeof(response) - strlen(response) - 1;
-
-	strsep(&cmd, ":");
-	if (!cmd) {
-		error("missing variable\n");
-		fastboot_tx_write_str("FAILmissing var");
-		return;
+static int get_block_size(void) {
+	int mmc_no = 0;
+	struct blk_desc *dev_desc;
+	mmc_no = fastboot_devinfo.dev_id;
+	dev_desc = blk_get_dev("mmc", mmc_no);
+	if (NULL == dev_desc) {
+		printf("** Block device MMC %d not supported\n",
+			mmc_no);
+		return 0;
 	}
+	return dev_desc->blksz;
+}
 
+static bool is_exist(char (*partition_base_name)[16], char *buffer, int count)
+{
+	int n;
+
+	for (n = 0; n < count; n++) {
+		if (!strcmp(partition_base_name[n],buffer))
+			return true;
+	}
+	return false;
+}
+/*get partition base name from gpt without "_a/_b"*/
+static int get_partition_base_name(char (*partition_base_name)[16])
+{
+	int n = 0;
+	int count = 0;
+	char *ptr1, *ptr2;
+	char buffer[16];
+
+	for (n = 0; n < g_pcount; n++) {
+		strcpy(buffer,g_ptable[n].name);
+		ptr1 = strstr(buffer, "_a");
+		ptr2 = strstr(buffer, "_b");
+		if (ptr1 != NULL) {
+			*ptr1 = '\0';
+			if (!is_exist(partition_base_name,buffer,count)) {
+				strcpy(partition_base_name[count++],buffer);
+			}
+		} else if (ptr2 != NULL) {
+			*ptr2 = '\0';
+			if (!is_exist(partition_base_name,buffer,count)) {
+				strcpy(partition_base_name[count++],buffer);
+			}
+		} else {
+			strcpy(partition_base_name[count++],buffer);
+		}
+	}
+	return count;
+}
+
+static bool is_slot(void)
+{
+	char slot_suffix[2][5] = {"_a","_b"};
+	int n;
+
+	for (n = 0; n < g_pcount; n++) {
+		if (strstr(g_ptable[n].name, slot_suffix[0]) ||
+		strstr(g_ptable[n].name, slot_suffix[1]))
+			return true;
+	}
+	return false;
+}
+
+static int get_single_var(char *cmd, char *response)
+{
 	char *str = cmd;
-	if (!strcmp_l1("partition-size:", cmd)) {
-		str += strlen("partition-size:");
+	size_t chars_left;
+	const char *s;
+
+	chars_left = FASTBOOT_RESPONSE_LEN - strlen(response) - 1;
+
+	if ((str = strstr(cmd, "partition-size:"))) {
+		str +=strlen("partition-size:");
 		struct fastboot_ptentry* fb_part;
 		fb_part = fastboot_flash_find_ptn(str);
 		if (!fb_part) {
 			strncat(response, "Wrong partition name.", chars_left);
-			goto fail;
-		}
-		else {
+			return -1;
+		} else {
 			char str_num[20];
-
 			sprintf(str_num, "0x%016x", fb_part->length * get_block_size());
 			strncat(response, str_num, chars_left);
 		}
-	} else if (!strcmp_l1("partition-type:", cmd)) {
-		str += strlen("partition-type:");
+	} else if ((str = strstr(cmd, "partition-type:"))) {
+		str +=strlen("partition-type:");
 		struct fastboot_ptentry* fb_part;
 		fb_part = fastboot_flash_find_ptn(str);
 		if (!fb_part) {
 			strncat(response, "Wrong partition name.", chars_left);
-			goto fail;
-		}
-		else {
+			return -1;
+		} else {
 			strncat(response, fb_part->fstype, chars_left);
 		}
-	} else if (!strcmp_l1("all", cmd)) {
-		/* FIXME need to return all vars here */
 	} else if (!strcmp_l1("version-baseband", cmd)) {
 		strncat(response, "N/A", chars_left);
 	} else if (!strcmp_l1("version-bootloader", cmd) ||
@@ -2821,81 +2942,235 @@ static void cb_getvar(struct usb_ep *ep, struct usb_request *req)
 		!strcmp_l1("max-download-size", cmd)) {
 		char str_num[12];
 
-		sprintf(str_num, "0x%08x", CONFIG_USB_FASTBOOT_BUF_SIZE);
+		sprintf(str_num, "0x%08x", CONFIG_FASTBOOT_BUF_SIZE);
 		strncat(response, str_num, chars_left);
 	} else if (!strcmp_l1("serialno", cmd)) {
 		s = get_serial();
 		if (s)
 			strncat(response, s, chars_left);
 		else {
-			strncat(response, "Value not set", chars_left);
-			goto fail;
+			strncat(response, "FAILValue not set", chars_left);
+			return -1;
 		}
 	} else if (!strcmp_l1("product", cmd)) {
 		strncat(response, PRODUCT_NAME, chars_left);
 	}
 #ifdef CONFIG_FASTBOOT_LOCK
 	else if (!strcmp_l1("secure", cmd)) {
-		strncat(response, FASTBOOT_VAR_SECURE, chars_left);
-	} else if (!strcmp_l1("unlocked",cmd)) {
-		if (fastboot_get_lock_stat() == FASTBOOT_UNLOCK) {
+		strncat(response, FASTBOOT_VAR_YES, chars_left);
+	} else if (!strcmp_l1("unlocked",cmd)){
+		int status = fastboot_get_lock_stat();
+		if (status == FASTBOOT_UNLOCK) {
 			strncat(response, FASTBOOT_VAR_YES, chars_left);
 		} else {
 			strncat(response, FASTBOOT_VAR_NO, chars_left);
 		}
 	}
+#else
+	else if (!strcmp_l1("secure", cmd)) {
+		strncat(response, FASTBOOT_VAR_NO, chars_left);
+	} else if (!strcmp_l1("unlocked",cmd)) {
+		strncat(response, FASTBOOT_VAR_NO, chars_left);
+	}
 #endif
+	else if (is_slotvar(cmd)) {
 #ifdef CONFIG_AVB_SUPPORT
-	else if (is_slotvar_avb(cmd)) {
 		if (get_slotvar_avb(&fsl_avb_ab_ops, cmd,
 				response + strlen(response), chars_left + 1) < 0)
-			goto fail;
-	}
-#elif CONFIG_FSL_BOOTCTL
-	else if (is_sotvar(cmd)) {
+			return -1;
+#elif defined(CONFIG_FSL_BOOTCTL)
 		if (get_slotvar(cmd, response + strlen(response), chars_left + 1) < 0)
-			goto fail;
-	}
+			return -1;
+#else
+		strncat(response, FASTBOOT_VAR_NO, chars_left);
 #endif
-	else {
-		strncat(response, "No such var", chars_left);
-		error("unknown variable: %s\n", cmd);
-		goto fail;
 	}
-	fastboot_tx_write_str(response);
-	return;
-fail:
-	strncpy(response, "FAIL", 4);
-	fastboot_tx_write_str(response);
-	return;
+	else {
+		char envstr[32];
+
+		snprintf(envstr, sizeof(envstr) - 1, "fastboot.%s", cmd);
+		s = getenv(envstr);
+		if (s) {
+			strncat(response, s, chars_left);
+		} else {
+			sprintf(response,"FAILunknow variable:%s",cmd);
+			printf("WARNING: unknown variable: %s\n", cmd);
+			return -1;
+		}
+	}
+	return 0;
 }
 
-static unsigned int rx_bytes_expected(unsigned int maxpacket)
+static void cb_getvar(struct usb_ep *ep, struct usb_request *req)
+{
+	char *cmd = req->buf;
+
+	strsep(&cmd, ":");
+	if (!cmd) {
+		error("missing variable");
+		fastboot_tx_write_str("FAILmissing var");
+	}
+
+	if (!strcmp_l1("all", cmd)) {
+		int num = 0;
+		int n = 0;
+		char var_name[30];
+		char response[FASTBOOT_VAR_NUM + 1][FASTBOOT_RESPONSE_LEN - 1];
+		char partition_base_name[MAX_PTN][16];
+		char slot_suffix[2][5] = {"_a","_b"};
+
+		memset(response,'\0',(FASTBOOT_VAR_NUM + 1) * (FASTBOOT_RESPONSE_LEN - 1));
+
+		/*get all variables*/
+		strcat(response[num], "INFOversion:");
+		get_single_var("version",response[num]);
+
+		num++;
+		strcat(response[num], "INFOversion-bootloader:");
+		get_single_var("version-bootloader",response[num]);
+
+		num++;
+		strcat(response[num], "INFOversion-baseband:");
+		get_single_var("version-baseband",response[num]);
+
+		num++;
+		strcat(response[num], "INFOproduct:");
+		get_single_var("product",response[num]);
+
+		num++;
+		strcat(response[num], "INFOsecure:");
+		get_single_var("secure",response[num]);
+
+		num++;
+		strcat(response[num], "INFOmax-download-size:");
+		get_single_var("max-download-size",response[num]);
+
+		num++;
+		strcat(response[num], "INFOunlocked:");
+		get_single_var("unlocked",response[num]);
+
+		num++;
+		strcat(response[num], "INFOoff-mode-charge:");
+		get_single_var("off-mode-charge",response[num]);
+
+		num++;
+		strcat(response[num], "INFObattery-voltage:");
+		get_single_var("battery-voltage",response[num]);
+
+		num++;
+		strcat(response[num], "INFOvariant:");
+		get_single_var("variant",response[num]);
+
+		num++;
+		strcat(response[num], "INFObattery-soc-ok:");
+		get_single_var("battery-soc-ok",response[num]);
+		/*get partition type*/
+		for (n = 0; n < g_pcount; n++) {
+			num++;
+			sprintf(response[num],"INFOpartition-type:%s:",g_ptable[n].name);
+			sprintf(var_name,"partition-type:%s",g_ptable[n].name);
+			get_single_var(var_name,response[num]);
+		}
+		/*get partition size*/
+		for (n = 0; n < g_pcount; n++) {
+			num++;
+			sprintf(response[num],"INFOpartition-size:%s:",g_ptable[n].name);
+			sprintf(var_name,"partition-size:%s",g_ptable[n].name);
+			get_single_var(var_name,response[num]);
+		}
+		/*slot related variables*/
+		if (is_slot()){
+			/*get has-slot variables*/
+			int count = 0;
+			count = get_partition_base_name(partition_base_name);
+			for (n = 0; n < count; n++) {
+				num++;
+				sprintf(response[num],"INFOhas-slot:%s:",partition_base_name[n]);
+				sprintf(var_name,"has-slot:%s",partition_base_name[n]);
+				get_single_var(var_name,response[num]);
+			}
+
+			num++;
+			strcat(response[num], "INFOcurrent-slot:");
+			get_single_var("current-slot",response[num]);
+
+			num++;
+			strcat(response[num], "INFOslot-count:");
+			get_single_var("slot-count",response[num]);
+			/*get slot-successful variable*/
+			for (n = 0; n < 2; n++) {
+				num++;
+				sprintf(response[num],"INFOslot-successful:%s:",slot_suffix[n]);
+				sprintf(var_name,"slot-successful:%s",slot_suffix[n]);
+				get_single_var(var_name,response[num]);
+			}
+			/*get slot-unbootable variable*/
+			for (n = 0; n < 2; n++) {
+				num++;
+				sprintf(response[num],"INFOslot-unbootable:%s:",slot_suffix[n]);
+				sprintf(var_name,"slot-unbootable:%s",slot_suffix[n]);
+				get_single_var(var_name,response[num]);
+			}
+			/*get slot-retry-count variable*/
+			for (n = 0; n < 2; n++) {
+				num++;
+				sprintf(response[num],"INFOslot-retry-count:%s:",slot_suffix[n]);
+				sprintf(var_name,"slot-retry-count:%s",slot_suffix[n]);
+				get_single_var(var_name,response[num]);
+			}
+		}
+
+		num++;
+		strncpy(response[num], "OKAYDone!", 10);
+
+		fastboot_tx_write((const char *)response,(num + 1) * (FASTBOOT_RESPONSE_LEN - 1));
+		return;
+	} else {
+		char response[FASTBOOT_RESPONSE_LEN - 1];
+		int status;
+
+		strcpy(response, "OKAY");
+		status = get_single_var(cmd,response);
+		if (status != 0) {
+			strncpy(response,"FAIL",4);
+		}
+		fastboot_tx_write_str(response);
+		return;
+	}
+}
+
+static unsigned int rx_bytes_expected(struct usb_ep *ep)
 {
 	int rx_remain = download_size - download_bytes;
-	int rem = 0;
-	if (rx_remain < 0)
+	unsigned int rem;
+	unsigned int maxpacket = ep->maxpacket;
+
+	if (rx_remain <= 0)
 		return 0;
-	if (rx_remain > EP_BUFFER_SIZE)
+	else if (rx_remain > EP_BUFFER_SIZE)
 		return EP_BUFFER_SIZE;
-	if (rx_remain < maxpacket) {
-		rx_remain = maxpacket;
-	} else if (rx_remain % maxpacket != 0) {
-		rem = rx_remain % maxpacket;
+
+	/*
+	 * Some controllers e.g. DWC3 don't like OUT transfers to be
+	 * not ending in maxpacket boundary. So just make them happy by
+	 * always requesting for integral multiple of maxpackets.
+	 * This shouldn't bother controllers that don't care about it.
+	 */
+	rem = rx_remain % maxpacket;
+	if (rem > 0)
 		rx_remain = rx_remain + (maxpacket - rem);
-	}
+
 	return rx_remain;
 }
 
 #define BYTES_PER_DOT	0x20000
 static void rx_handler_dl_image(struct usb_ep *ep, struct usb_request *req)
 {
-	char response[RESPONSE_LEN];
+	char response[FASTBOOT_RESPONSE_LEN];
 	unsigned int transfer_size = download_size - download_bytes;
 	const unsigned char *buffer = req->buf;
 	unsigned int buffer_size = req->actual;
 	unsigned int pre_dot_num, now_dot_num;
-	unsigned int max;
 
 	if (req->status != 0) {
 		printf("Bad status: %d\n", req->status);
@@ -2905,7 +3180,7 @@ static void rx_handler_dl_image(struct usb_ep *ep, struct usb_request *req)
 	if (buffer_size < transfer_size)
 		transfer_size = buffer_size;
 
-	memcpy((void *)CONFIG_USB_FASTBOOT_BUF_ADDR + download_bytes,
+	memcpy((void *)CONFIG_FASTBOOT_BUF_ADDR + download_bytes,
 	       buffer, transfer_size);
 
 	pre_dot_num = download_bytes / BYTES_PER_DOT;
@@ -2928,7 +3203,7 @@ static void rx_handler_dl_image(struct usb_ep *ep, struct usb_request *req)
 		req->complete = rx_handler_command;
 		req->length = EP_BUFFER_SIZE;
 
-		sprintf(response, "OKAY");
+		strcpy(response, "OKAY");
 		fastboot_tx_write_str(response);
 
 		printf("\ndownloading of %d bytes finished\n", download_bytes);
@@ -2967,11 +3242,7 @@ static void rx_handler_dl_image(struct usb_ep *ep, struct usb_request *req)
 #endif
 #endif
 	} else {
-		max = is_high_speed ? hs_ep_out.wMaxPacketSize :
-				fs_ep_out.wMaxPacketSize;
-		req->length = rx_bytes_expected(max);
-		if (req->length < ep->maxpacket)
-			req->length = ep->maxpacket;
+		req->length = rx_bytes_expected(ep);
 	}
 
 	req->actual = 0;
@@ -2981,8 +3252,7 @@ static void rx_handler_dl_image(struct usb_ep *ep, struct usb_request *req)
 static void cb_download(struct usb_ep *ep, struct usb_request *req)
 {
 	char *cmd = req->buf;
-	char response[RESPONSE_LEN];
-	unsigned int max;
+	char response[FASTBOOT_RESPONSE_LEN];
 
 	strsep(&cmd, ":");
 	download_size = simple_strtoul(cmd, NULL, 16);
@@ -2991,18 +3261,14 @@ static void cb_download(struct usb_ep *ep, struct usb_request *req)
 	printf("Starting download of %d bytes\n", download_size);
 
 	if (0 == download_size) {
-		sprintf(response, "FAILdata invalid size");
-	} else if (download_size > CONFIG_USB_FASTBOOT_BUF_SIZE) {
+		strcpy(response, "FAILdata invalid size");
+	} else if (download_size > CONFIG_FASTBOOT_BUF_SIZE) {
 		download_size = 0;
-		sprintf(response, "FAILdata too large");
+		strcpy(response, "FAILdata too large");
 	} else {
 		sprintf(response, "DATA%08x", download_size);
 		req->complete = rx_handler_dl_image;
-		max = is_high_speed ? hs_ep_out.wMaxPacketSize :
-			fs_ep_out.wMaxPacketSize;
-		req->length = rx_bytes_expected(max);
-		if (req->length < ep->maxpacket)
-			req->length = ep->maxpacket;
+		req->length = rx_bytes_expected(ep);
 	}
 	fastboot_tx_write_str(response);
 }
@@ -3042,6 +3308,7 @@ static void cb_continue(struct usb_ep *ep, struct usb_request *req)
 	fastboot_tx_write_str("OKAY");
 }
 
+
 #ifdef CONFIG_FASTBOOT_LOCK
 
 int do_lock_status(cmd_tbl_t *cmdtp, int flag, int argc, char * const argv[]) {
@@ -3065,10 +3332,12 @@ U_BOOT_CMD(
 	"lock_status",
 	"lock_status");
 
-static int do_fastboot_unlock(void)
+static int do_fastboot_unlock(bool force)
 {
 	int status;
-	if (fastboot_lock_enable() == FASTBOOT_UL_ENABLE) {
+	if (force)
+		set_fastboot_lock_disable();
+	if ((fastboot_lock_enable() == FASTBOOT_UL_ENABLE) || force) {
 		printf("It is able to unlock device. %d\n",fastboot_lock_enable());
 		if (fastboot_get_lock_stat() == FASTBOOT_UNLOCK) {
 			printf("The device is already unlocked\n");
@@ -3087,7 +3356,6 @@ static int do_fastboot_unlock(void)
 		rbkidx_erase();
 		printf("Wipe stored_rollback_index completed.\n");
 #endif
-
 	} else {
 		printf("It is not able to unlock device.");
 		return -1;
@@ -3117,16 +3385,16 @@ static int do_fastboot_lock(void)
 static void cb_flashing(struct usb_ep *ep, struct usb_request *req)
 {
 	char *cmd = req->buf;
-	char response[RESPONSE_LEN];
+	char response[FASTBOOT_RESPONSE_LEN];
 	unsigned char len = strlen(cmd);
-	int status;
+	FbLockState status;
 	if (!strncmp(cmd + len - 15, "unlock_critical", 15)) {
 		strcpy(response, "OKAY");
 	} else if (!strncmp(cmd + len - 13, "lock_critical", 13)) {
 		strcpy(response, "OKAY");
 	} else if (!strncmp(cmd + len - 6, "unlock", 6)) {
 		printf("flashing unlock.\n");
-		status = do_fastboot_unlock();
+		status = do_fastboot_unlock(false);
 		if (status >= 0)
 			strcpy(response, "OKAY");
 		else
@@ -3150,14 +3418,14 @@ static void cb_flashing(struct usb_ep *ep, struct usb_request *req)
 static int partition_table_valid(void)
 {
 	int status, mmc_no;
-	block_dev_desc_t *dev_desc;
+	struct blk_desc *dev_desc;
 	disk_partition_t info;
-
 	mmc_no = fastboot_devinfo.dev_id;
-	dev_desc = get_dev("mmc", mmc_no);
-
-	status = get_partition_info(dev_desc, 1, &info);
-
+	dev_desc = blk_get_dev("mmc", mmc_no);
+	if (dev_desc)
+		status = part_get_info(dev_desc, 1, &info);
+	else
+		status = -1;
 	return (status == 0);
 }
 
@@ -3165,17 +3433,20 @@ static int partition_table_valid(void)
 static void cb_flash(struct usb_ep *ep, struct usb_request *req)
 {
 	char *cmd = req->buf;
-	char response[RESPONSE_LEN];
+	char response[FASTBOOT_RESPONSE_LEN];
 
 	strsep(&cmd, ":");
 	if (!cmd) {
-		error("missing partition name\n");
+		error("missing partition name");
 		fastboot_tx_write_str("FAILmissing partition name");
 		return;
 	}
 
+	/* initialize the response buffer */
+	fb_response_str = response;
+
 #ifdef CONFIG_FASTBOOT_LOCK
-	FbLockState status;
+	int status;
 	status = fastboot_get_lock_stat();
 
 	if (status == FASTBOOT_LOCK) {
@@ -3192,35 +3463,34 @@ static void cb_flash(struct usb_ep *ep, struct usb_request *req)
 		return;
 	}
 #endif
-
-	strcpy(response, "FAILno flash device defined");
+	fastboot_fail("no flash device defined");
 
 #ifdef CONFIG_FSL_FASTBOOT
 #ifdef CONFIG_FASTBOOT_LOCK
 	int gpt_valid_pre = 0;
 	int gpt_valid_pst = 0;
-
 	if (strncmp(cmd, "gpt", 3) == 0)
 		gpt_valid_pre = partition_table_valid();
 #endif
-
-	rx_process_flash(cmd, response);
-
+	rx_process_flash(cmd);
 #ifdef CONFIG_FASTBOOT_LOCK
 	if (strncmp(cmd, "gpt", 3) == 0) {
 		gpt_valid_pst = partition_table_valid();
-
 		/* If gpt is valid, load partitons table into memory.
 		   So if the next command is "fastboot reboot bootloader",
 		   it can find the "misc" partition to r/w. */
 		if(gpt_valid_pst)
 			_fastboot_load_partitions();
-
 		/* If gpt invalid -> valid, write unlock status, also wipe data. */
-		if ((gpt_valid_pre == 0) && (gpt_valid_pst == 1)) {
-			do_fastboot_unlock();
-		}
+		if ((gpt_valid_pre == 0) && (gpt_valid_pst == 1))
+			do_fastboot_unlock(true);
 	}
+
+#endif
+#ifdef CONFIG_FASTBOOT_FLASH_NAND_DEV
+	fb_nand_flash_write(cmd,
+			    (void *)CONFIG_FASTBOOT_BUF_ADDR,
+			    download_bytes);
 #endif
 #endif
 	fastboot_tx_write_str(response);
@@ -3231,7 +3501,7 @@ static void cb_flash(struct usb_ep *ep, struct usb_request *req)
 static void cb_erase(struct usb_ep *ep, struct usb_request *req)
 {
 	char *cmd = req->buf;
-	char response[RESPONSE_LEN];
+	char response[FASTBOOT_RESPONSE_LEN];
 
 	strsep(&cmd, ":");
 	if (!cmd) {
@@ -3240,16 +3510,17 @@ static void cb_erase(struct usb_ep *ep, struct usb_request *req)
 		return;
 	}
 
+	/* initialize the response buffer */
+	fb_response_str = response;
+
 #ifdef CONFIG_FASTBOOT_LOCK
 	FbLockState status;
 	status = fastboot_get_lock_stat();
-
 	if (status == FASTBOOT_LOCK) {
 		error("device is LOCKed!\n");
 		strcpy(response, "FAIL device is locked.");
 		fastboot_tx_write_str(response);
 		return;
-
 	} else if (status == FASTBOOT_LOCK_ERROR) {
 		error("write lock status into device!\n");
 		fastboot_set_lock_stat(FASTBOOT_LOCK);
@@ -3258,7 +3529,6 @@ static void cb_erase(struct usb_ep *ep, struct usb_request *req)
 		return;
 	}
 #endif
-
 	rx_process_erase(cmd, response);
 	fastboot_tx_write_str(response);
 }
@@ -3293,7 +3563,7 @@ static void cb_set_active_avb(struct usb_ep *ep, struct usb_request *req)
 
 	return;
 }
-#endif
+#endif /*CONFIG_AVB_SUPPORT*/
 
 #ifdef CONFIG_FSL_FASTBOOT
 static void cb_reboot_bootloader(struct usb_ep *ep, struct usb_request *req)
@@ -3360,7 +3630,7 @@ static const struct cmd_dispatch_info cmd_dispatch_info[] = {
 		.cmd = "set_active",
 		.cb = cb_set_active_avb,
 	},
-#elif CONFIG_FSL_BOOTCTL
+#elif defined(CONFIG_FSL_BOOTCTL)
 	{
 		.cmd = "set_active",
 		.cb = cb_set_active,
@@ -3374,6 +3644,9 @@ static void rx_handler_command(struct usb_ep *ep, struct usb_request *req)
 	void (*func_cb)(struct usb_ep *ep, struct usb_request *req) = NULL;
 	int i;
 
+	if (req->status != 0 || req->length == 0)
+		return;
+
 	for (i = 0; i < ARRAY_SIZE(cmd_dispatch_info); i++) {
 		if (!strcmp_l1(cmd_dispatch_info[i].cmd, cmdbuf)) {
 			func_cb = cmd_dispatch_info[i].cb;
@@ -3382,7 +3655,7 @@ static void rx_handler_command(struct usb_ep *ep, struct usb_request *req)
 	}
 
 	if (!func_cb) {
-		error("unknown command: %s\n", cmdbuf);
+		error("unknown command: %s", cmdbuf);
 		fastboot_tx_write_str("FAILunknown command");
 	} else {
 		if (req->actual < req->length) {
@@ -3390,14 +3663,12 @@ static void rx_handler_command(struct usb_ep *ep, struct usb_request *req)
 			buf[req->actual] = 0;
 			func_cb(ep, req);
 		} else {
-			error("buffer overflow\n");
+			error("buffer overflow");
 			fastboot_tx_write_str("FAILbuffer overflow");
 		}
 	}
 
-	if (req->status == 0) {
-		*cmdbuf = '\0';
-		req->actual = 0;
-		usb_ep_queue(ep, req, 0);
-	}
+	*cmdbuf = '\0';
+	req->actual = 0;
+	usb_ep_queue(ep, req, 0);
 }

@@ -34,11 +34,12 @@
 #define ALIGN_BYTES 64 /*armv7 cache line need 64 bytes aligned */
 
 //#define FASTBOOT_LOCK_DEBUG
+#define FASTBOOT_ENCRYPT_LOCK
 
 #ifdef FASTBOOT_LOCK_DEBUG
-#define DEBUG(format, ...) printf(format, ##__VA_ARGS__)
+#define FB_DEBUG(format, ...) printf(format, ##__VA_ARGS__)
 #else
-#define DEBUG(format, ...)
+#define FB_DEBUG(format, ...)
 #endif
 
 typedef enum {
@@ -62,7 +63,7 @@ int fastboot_set_lock_stat(FbLockState lock);
 int fastboot_wipe_data_partition(void);
 
 FbLockEnableResult fastboot_lock_enable(void);
+void set_fastboot_lock_disable(void);
 
 int display_lock(FbLockState lock, int verify);
-
 #endif
