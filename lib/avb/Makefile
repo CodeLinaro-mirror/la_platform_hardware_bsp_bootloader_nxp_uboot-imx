@@ -6,6 +6,7 @@ subdir-ccflags-y += -D_FILE_OFFSET_BITS=64 \
 			-Wextra \
 			-Wformat=2 \
 			-Wno-psabi \
+			-Wno-type-limits \
 			-Wno-unused-parameter \
 			-ffunction-sections \
 			-std=gnu99
