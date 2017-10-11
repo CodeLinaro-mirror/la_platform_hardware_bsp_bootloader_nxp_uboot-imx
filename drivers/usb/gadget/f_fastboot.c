@@ -35,6 +35,7 @@
 #ifdef CONFIG_IMX_TRUSTY_OS
 extern int armv7_init_nonsec(void);
 extern void trusty_os_init(void);
+#include <trusty/libtipc.h>
 #endif
 
 #ifdef CONFIG_FSL_FASTBOOT
@@ -1864,6 +1865,7 @@ void tee_setup(void)
 #ifdef NON_SECURE_FASTBOOT
 	armv7_init_nonsec();
 	trusty_os_init();
+	trusty_ipc_init();
 #endif
 
 fail:
@@ -2183,6 +2185,10 @@ int do_boota(cmd_tbl_t *cmdtp, int flag, int argc, char * const argv[]) {
 	if (avb_out_data != NULL)
 		avb_slot_verify_data_free(avb_out_data);
 
+#ifdef CONFIG_IMX_TRUSTY_OS
+	/* put ql-tipc to release resource for Linux */
+	trusty_ipc_shutdown();
+#endif
 	do_bootm(NULL, 0, 4, bootm_args);
 
 	/* This only happens if image is somehow faulty so we start over */
@@ -2930,7 +2936,7 @@ static int get_single_var(char *cmd, char *response)
 			strncat(response, "Wrong partition name.", chars_left);
 			return -1;
 		} else {
-			snprintf(response + strlen(response), chars_left, "0x%016x", fb_part->length * get_block_size());
+			snprintf(response + strlen(response), chars_left, "0x%x", fb_part->length * get_block_size());
 		}
 	} else if ((str = strstr(cmd, "partition-type:"))) {
 		str +=strlen("partition-type:");
@@ -2960,15 +2966,15 @@ static int get_single_var(char *cmd, char *response)
 	} else if (!strcmp_l1("downloadsize", cmd) ||
 		!strcmp_l1("max-download-size", cmd)) {
 
-		snprintf(response + strlen(response), chars_left, "0x%08x", CONFIG_FASTBOOT_BUF_SIZE);
+		snprintf(response + strlen(response), chars_left, "0x%x", CONFIG_FASTBOOT_BUF_SIZE);
 	} else if (!strcmp_l1("erase-block-size", cmd)) {
 		mmc_no = fastboot_devinfo.dev_id;
 		dev_desc = blk_get_dev("mmc", mmc_no);
-		snprintf(response + strlen(response), chars_left, "0x%08x", (unsigned int)dev_desc->blksz);
+		snprintf(response + strlen(response), chars_left, "0x%x", (unsigned int)dev_desc->blksz);
 	} else if (!strcmp_l1("logical-block-size", cmd)) {
 		mmc_no = fastboot_devinfo.dev_id;
 		dev_desc = blk_get_dev("mmc", mmc_no);
-		snprintf(response + strlen(response), chars_left, "0x%08x", (unsigned int)dev_desc->blksz);
+		snprintf(response + strlen(response), chars_left, "0x%x", (unsigned int)dev_desc->blksz);
 	} else if (!strcmp_l1("serialno", cmd)) {
 		s = get_serial();
 		if (s)
@@ -3421,6 +3427,7 @@ static void cb_flashing(struct usb_ep *ep, struct usb_request *req)
 	char response[FASTBOOT_RESPONSE_LEN];
 	unsigned char len = strlen(cmd);
 	FbLockState status;
+	FbLockEnableResult result;
 	if (!strncmp(cmd + len - 15, "unlock_critical", 15)) {
 		strcpy(response, "OKAY");
 	} else if (!strncmp(cmd + len - 13, "lock_critical", 13)) {
@@ -3439,6 +3446,18 @@ static void cb_flashing(struct usb_ep *ep, struct usb_request *req)
 			strcpy(response, "OKAY");
 		else
 			strcpy(response, "FAIL lock device failed.");
+	} else if (!strncmp(cmd + len - 18, "get_unlock_ability", 18)) {
+		result = fastboot_lock_enable();
+		if (result == FASTBOOT_UL_ENABLE) {
+			fastboot_tx_write_str("INFO1");
+			strcpy(response, "OKAY");
+		} else if (result == FASTBOOT_UL_DISABLE) {
+			fastboot_tx_write_str("INFO0");
+			strcpy(response, "OKAY");
+		} else {
+			printf("flashing get_unlock_ability fail!\n");
+			strcpy(response, "FAIL get unlock ability failed.");
+		}
 	} else {
 		printf("Unknown flashing command:%s\n", cmd);
 		strcpy(response, "FAIL command not defined");
