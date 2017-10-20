@@ -2114,7 +2114,7 @@ int do_boota(cmd_tbl_t *cmdtp, int flag, int argc, char * const argv[]) {
 		printf(" verify OK, boot '%s%s'\n", avb_loadpart->partition_name, avb_out_data->ab_suffix);
 		char bootargs_sec[2048];
 		sprintf(bootargs_sec, "androidboot.slot_suffix=%s %s",
-			(avb_out_data->ab_suffix + sizeof(char)), avb_out_data->cmdline);
+			avb_out_data->ab_suffix, avb_out_data->cmdline);
 		setenv("bootargs_sec", bootargs_sec);
 #ifdef CONFIG_SYSTEM_RAMDISK_SUPPORT
 		if(!is_recovery_mode)
@@ -2163,7 +2163,7 @@ int do_boota(cmd_tbl_t *cmdtp, int flag, int argc, char * const argv[]) {
 			goto fail;
 		}
 		char bootargs_sec[ANDR_BOOT_ARGS_SIZE];
-		sprintf(bootargs_sec, "androidboot.slot_suffix=%s", (slot + sizeof(char)));
+		sprintf(bootargs_sec, "androidboot.slot_suffix=%s", slot);
 		setenv("bootargs_sec", bootargs_sec);
 #ifdef CONFIG_SYSTEM_RAMDISK_SUPPORT
 		if(!is_recovery_mode)
