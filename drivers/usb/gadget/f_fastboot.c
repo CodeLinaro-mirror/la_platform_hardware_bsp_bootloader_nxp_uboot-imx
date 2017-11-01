@@ -2756,6 +2756,15 @@ static int fastboot_set_alt(struct usb_function *f,
 		ret = -EINVAL;
 		goto err;
 	}
+#ifdef CONFIG_ANDROID_THINGS_SUPPORT
+	/*
+	 * fastboot host end implement to get data in one bulk package so need
+	 * large buffer for the "fastboot upload" and "fastboot get_staged".
+	 */
+	if (f_fb->in_req->buf)
+		free(f_fb->in_req->buf);
+	f_fb->in_req->buf = memalign(CONFIG_SYS_CACHELINE_SIZE, EP_BUFFER_SIZE * 32);
+#endif
 	f_fb->in_req->complete = fastboot_complete;
 
 	ret = usb_ep_queue(f_fb->out_ep, f_fb->out_req, 0);
@@ -2961,8 +2970,9 @@ static int get_single_var(char *cmd, char *response)
 	char *str = cmd;
 	size_t chars_left;
 	const char *s;
-	int mmc_no = 0;
-	struct blk_desc *dev_desc;
+	struct mmc *mmc;
+	int mmc_dev_no;
+	int blksz;
 
 	chars_left = FASTBOOT_RESPONSE_LEN - strlen(response) - 1;
 
@@ -3006,13 +3016,14 @@ static int get_single_var(char *cmd, char *response)
 
 		snprintf(response + strlen(response), chars_left, "0x%x", CONFIG_FASTBOOT_BUF_SIZE);
 	} else if (!strcmp_l1("erase-block-size", cmd)) {
-		mmc_no = fastboot_devinfo.dev_id;
-		dev_desc = blk_get_dev("mmc", mmc_no);
-		snprintf(response + strlen(response), chars_left, "0x%x", (unsigned int)dev_desc->blksz);
+		mmc_dev_no = mmc_get_env_dev();
+		mmc = find_mmc_device(mmc_dev_no);
+		blksz = get_block_size();
+		snprintf(response + strlen(response), chars_left, "0x%x",
+				(blksz * mmc->erase_grp_size));
 	} else if (!strcmp_l1("logical-block-size", cmd)) {
-		mmc_no = fastboot_devinfo.dev_id;
-		dev_desc = blk_get_dev("mmc", mmc_no);
-		snprintf(response + strlen(response), chars_left, "0x%x", (unsigned int)dev_desc->blksz);
+		blksz = get_block_size();
+		snprintf(response + strlen(response), chars_left, "0x%x", blksz);
 	} else if (!strcmp_l1("serialno", cmd)) {
 		s = get_serial();
 		if (s)
@@ -3279,6 +3290,25 @@ static void rx_handler_dl_image(struct usb_ep *ep, struct usb_request *req)
 	usb_ep_queue(ep, req, 0);
 }
 
+static void cb_upload(struct usb_ep *ep, struct usb_request *req)
+{
+	char response[FASTBOOT_RESPONSE_LEN];
+
+	if (!download_bytes || download_bytes > (EP_BUFFER_SIZE * 32)) {
+		sprintf(response, "FAIL");
+		fastboot_tx_write_str(response);
+		return;
+	}
+
+	printf("Will upload %d bytes.\n", download_bytes);
+	snprintf(response, FASTBOOT_RESPONSE_LEN, "DATA%08x", download_bytes);
+	fastboot_tx_write_str(response);
+
+	fastboot_tx_write((const char *)(interface.transfer_buffer), download_bytes);
+
+	snprintf(response,FASTBOOT_RESPONSE_LEN, "OKAY");
+	fastboot_tx_write_str(response);
+}
 static void cb_download(struct usb_ep *ep, struct usb_request *req)
 {
 	char *cmd = req->buf;
@@ -3637,6 +3667,9 @@ static const struct cmd_dispatch_info cmd_dispatch_info[] = {
 	}, {
 		.cmd = "getvar:",
 		.cb = cb_getvar,
+	}, {
+		.cmd = "upload",
+		.cb = cb_upload,
 	}, {
 		.cmd = "download:",
 		.cb = cb_download,
