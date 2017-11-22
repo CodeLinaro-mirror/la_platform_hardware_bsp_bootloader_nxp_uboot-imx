@@ -119,12 +119,19 @@ boot_metric metrics = {
 	.sw    = 0
 };
 
+typedef struct usb_req usb_req;
+struct usb_req {
+	struct usb_request *in_req;
+	usb_req *next;
+};
+
 struct f_fastboot {
 	struct usb_function usb_function;
 
 	/* IN/OUT EP's and corresponding requests */
 	struct usb_ep *in_ep, *out_ep;
 	struct usb_request *in_req, *out_req;
+	usb_req *front, *rear;
 };
 
 static inline struct f_fastboot *func_to_fastboot(struct usb_function *f)
@@ -2619,6 +2626,24 @@ void fastboot_okay(const char *reason)
 	strncat(fb_response_str, reason, FASTBOOT_RESPONSE_LEN - 4 - 1);
 }
 
+static void fastboot_fifo_complete(struct usb_ep *ep, struct usb_request *req)
+{
+	int status = req->status;
+	usb_req *request;
+
+	if (!status) {
+		if (fastboot_func->front != NULL) {
+			request = fastboot_func->front;
+			fastboot_func->front = fastboot_func->front->next;
+			usb_ep_free_request(ep, request->in_req);
+			free(request);
+		} else {
+			printf("fail free request\n");
+		}
+		return;
+	}
+}
+
 static void fastboot_complete(struct usb_ep *ep, struct usb_request *req)
 {
 	int status = req->status;
@@ -2680,6 +2705,7 @@ static void fastboot_unbind(struct usb_configuration *c, struct usb_function *f)
 
 static void fastboot_disable(struct usb_function *f)
 {
+	usb_req *req;
 	struct f_fastboot *f_fb = func_to_fastboot(f);
 
 	usb_ep_disable(f_fb->out_ep);
@@ -2693,8 +2719,20 @@ static void fastboot_disable(struct usb_function *f)
 	if (f_fb->in_req) {
 		free(f_fb->in_req->buf);
 		usb_ep_free_request(f_fb->in_ep, f_fb->in_req);
+
+		/* disable usb request FIFO */
+		while(f_fb->front != NULL) {
+			req = f_fb->front;
+			f_fb->front = f_fb->front->next;
+			free(req->in_req->buf);
+			usb_ep_free_request(f_fb->in_ep, req->in_req);
+			free(req);
+		}
+
+		f_fb->rear = NULL;
 		f_fb->in_req = NULL;
 	}
+
 }
 
 static struct usb_request *fastboot_start_ep(struct usb_ep *ep)
@@ -2767,6 +2805,8 @@ static int fastboot_set_alt(struct usb_function *f,
 #endif
 	f_fb->in_req->complete = fastboot_complete;
 
+	f_fb->front = f_fb->rear = NULL;
+
 	ret = usb_ep_queue(f_fb->out_ep, f_fb->out_req, 0);
 	if (ret)
 		goto err;
@@ -2810,18 +2850,57 @@ static int fastboot_add(struct usb_configuration *c)
 }
 DECLARE_GADGET_BIND_CALLBACK(usb_dnl_fastboot, fastboot_add);
 
+static int fastboot_tx_write_more(const char *buffer)
+{
+	int ret = 0;
+
+	/* alloc usb request FIFO node */
+	usb_req *req = (usb_req *)malloc(sizeof(usb_req));
+	if (!req) {
+		printf("failed alloc usb req!\n");
+		return -ENOMEM;
+	}
+
+	/* usb request node FIFO enquene */
+	if ((fastboot_func->front == NULL) && (fastboot_func->rear == NULL)) {
+		fastboot_func->front = fastboot_func->rear = req;
+		req->next = NULL;
+	} else {
+		fastboot_func->rear->next = req;
+		fastboot_func->rear = req;
+		req->next = NULL;
+	}
+
+	/* alloc in request for current node */
+	req->in_req = fastboot_start_ep(fastboot_func->in_ep);
+	if (!req->in_req) {
+		printf("failed alloc req in\n");
+		fastboot_disable(&(fastboot_func->usb_function));
+		return  -EINVAL;
+	}
+	req->in_req->complete = fastboot_fifo_complete;
+
+	memcpy(req->in_req->buf, buffer, strlen(buffer));
+	req->in_req->length = strlen(buffer);
+
+	ret = usb_ep_queue(fastboot_func->in_ep, req->in_req, 0);
+	if (ret) {
+		printf("Error %d on queue\n", ret);
+		return -EINVAL;
+	}
+
+	ret = 0;
+	return ret;
+}
+
 static int fastboot_tx_write(const char *buffer, unsigned int buffer_size)
 {
 	struct usb_request *in_req = fastboot_func->in_req;
 	int ret;
 
-	/* TODO: Investigate why this is necessary */
-	udelay(8500);
-
 	memcpy(in_req->buf, buffer, buffer_size);
 	in_req->length = buffer_size;
 
-	usb_gadget_handle_interrupts(0);
 	usb_ep_dequeue(fastboot_func->in_ep, in_req);
 
 	ret = usb_ep_queue(fastboot_func->in_ep, in_req, 0);
@@ -3102,11 +3181,12 @@ static void cb_getvar(struct usb_ep *ep, struct usb_request *req)
 
 		memset(response, '\0', FASTBOOT_RESPONSE_LEN - 1);
 
+
 		/* get common variables */
 		for (n = 0; n < FASTBOOT_COMMON_VAR_NUM; n++) {
 			snprintf(response, sizeof(response), "INFO%s:", fastboot_common_var[n]);
 			get_single_var(fastboot_common_var[n], response);
-			fastboot_tx_write_str(response);
+			fastboot_tx_write_more(response);
 		}
 
 		/* get partition type */
@@ -3114,14 +3194,14 @@ static void cb_getvar(struct usb_ep *ep, struct usb_request *req)
 			snprintf(response, sizeof(response), "INFOpartition-type:%s:", g_ptable[n].name);
 			snprintf(var_name, sizeof(var_name), "partition-type:%s", g_ptable[n].name);
 			get_single_var(var_name, response);
-			fastboot_tx_write_str(response);
+			fastboot_tx_write_more(response);
 		}
 		/* get partition size */
 		for (n = 0; n < g_pcount; n++) {
 			snprintf(response, sizeof(response), "INFOpartition-size:%s:", g_ptable[n].name);
 			snprintf(var_name, sizeof(var_name), "partition-size:%s", g_ptable[n].name);
 			get_single_var(var_name,response);
-			fastboot_tx_write_str(response);
+			fastboot_tx_write_more(response);
 		}
 		/* slot related variables */
 		if (is_slot()) {
@@ -3131,41 +3211,41 @@ static void cb_getvar(struct usb_ep *ep, struct usb_request *req)
 				snprintf(response, sizeof(response), "INFOhas-slot:%s:", partition_base_name[n]);
 				snprintf(var_name, sizeof(var_name), "has-slot:%s", partition_base_name[n]);
 				get_single_var(var_name,response);
-				fastboot_tx_write_str(response);
+				fastboot_tx_write_more(response);
 			}
 			/* get current slot */
 			strncpy(response, "INFOcurrent-slot:", sizeof(response));
 			get_single_var("current-slot", response);
-			fastboot_tx_write_str(response);
+			fastboot_tx_write_more(response);
 			/* get slot count */
 			strncpy(response, "INFOslot-count:", sizeof(response));
 			get_single_var("slot-count", response);
-			fastboot_tx_write_str(response);
+			fastboot_tx_write_more(response);
 			/* get slot-successful variable */
 			for (n = 0; n < 2; n++) {
 				snprintf(response, sizeof(response), "INFOslot-successful:%s:", slot_suffix[n]);
 				snprintf(var_name, sizeof(var_name), "slot-successful:%s", slot_suffix[n]);
 				get_single_var(var_name, response);
-				fastboot_tx_write_str(response);
+				fastboot_tx_write_more(response);
 			}
 			/*get slot-unbootable variable*/
 			for (n = 0; n < 2; n++) {
 				snprintf(response, sizeof(response), "INFOslot-unbootable:%s:", slot_suffix[n]);
 				snprintf(var_name, sizeof(var_name), "slot-unbootable:%s", slot_suffix[n]);
 				get_single_var(var_name, response);
-				fastboot_tx_write_str(response);
+				fastboot_tx_write_more(response);
 			}
 			/*get slot-retry-count variable*/
 			for (n = 0; n < 2; n++) {
 				snprintf(response, sizeof(response), "INFOslot-retry-count:%s:", slot_suffix[n]);
 				snprintf(var_name, sizeof(var_name), "slot-retry-count:%s", slot_suffix[n]);
 				get_single_var(var_name, response);
-				fastboot_tx_write_str(response);
+				fastboot_tx_write_more(response);
 			}
 		}
 
 		strncpy(response, "OKAYDone!", 10);
-		fastboot_tx_write_str(response);
+		fastboot_tx_write_more(response);
 
 		return;
 	} else {
@@ -3728,6 +3808,10 @@ static void rx_handler_command(struct usb_ep *ep, struct usb_request *req)
 	char *cmdbuf = req->buf;
 	void (*func_cb)(struct usb_ep *ep, struct usb_request *req) = NULL;
 	int i;
+
+	/* init in request FIFO pointer */
+	fastboot_func->front = NULL;
+	fastboot_func->rear  = NULL;
 
 	if (req->status != 0 || req->length == 0)
 		return;
