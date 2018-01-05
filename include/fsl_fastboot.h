@@ -7,6 +7,7 @@
 
 #ifndef FSL_FASTBOOT_H
 #define FSL_FASTBOOT_H
+#include <stdbool.h>
 
 #define FASTBOOT_PTENTRY_FLAGS_REPEAT(n)              (n & 0x0f)
 #define FASTBOOT_PTENTRY_FLAGS_REPEAT_MASK            0x0000000F
@@ -38,7 +39,9 @@
 #define FASTBOOT_MMC_NONE_PARTITION_ID -1
 #define FASTBOOT_MMC_BOOT1_PARTITION_ID  2
 
-#ifdef CONFIG_ANDROID_THINGS_SUPPORT
+#define FASTBOOT_PARTITION_TEE "tos"
+
+#ifdef CONFIG_ANDROID_AB_SUPPORT
 #define FASTBOOT_PARTITION_BOOT_A "boot_a"
 #define FASTBOOT_PARTITION_RECOVERY "recovery"
 #define FASTBOOT_PARTITION_SYSTEM_A "system_a"
@@ -46,7 +49,6 @@
 #define FASTBOOT_PARTITION_DATA "userdata"
 #define FASTBOOT_PARTITION_BOOT_B "boot_b"
 #define FASTBOOT_PARTITION_SYSTEM_B "system_b"
-#define FASTBOOT_PARTITION_TEE "tos"
 #ifdef CONFIG_AVB_SUPPORT
 #define FASTBOOT_PARTITION_VBMETA_A "vbmeta_a"
 #define FASTBOOT_PARTITION_VBMETA_B "vbmeta_b"
@@ -201,12 +203,18 @@ void fastboot_run_bootmode(void);
 /*Setup board-relative fastboot environment */
 void board_fastboot_setup(void);
 
+/*return partition index according name*/
+int fastboot_flash_find_index(const char *name);
+
+/*check whether bootloader is overlay with GPT table*/
+bool bootloader_gpt_overlay(void);
 /* Check whether the combo keys pressed
  * Return 1 if combo keys pressed for recovery boot
  * Return 0 if no combo keys pressed
  */
 int is_recovery_key_pressing(void);
 
+int fastboot_tx_write_str(const char *buffer);
 #ifdef CONFIG_FASTBOOT_STORAGE_NAND
 /*Save parameters for NAND storage partitions */
 void save_parts_values(struct fastboot_ptentry *ptn,
