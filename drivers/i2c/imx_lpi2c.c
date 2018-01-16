@@ -9,7 +9,7 @@
 #include <asm/io.h>
 #include <asm/arch/clock.h>
 #include <asm/arch/imx-regs.h>
-#include <asm/arch/imx_lpi2c.h>
+#include <imx_lpi2c.h>
 #include <asm/arch/sys_proto.h>
 #include <dm.h>
 #include <fdtdec.h>
@@ -192,7 +192,7 @@ static int bus_i2c_stop(struct udevice *bus)
 	struct imx_lpi2c_reg *regs = (struct imx_lpi2c_reg *)dev_get_addr(bus);
 	lpi2c_status_t result = LPI2C_SUCESS;
 	u32 status;
-	ulong start_time = get_timer(0);
+	ulong start_time;
 
 	result = bus_i2c_wait_for_tx_ready(bus);
 	if (result) {
@@ -203,6 +203,7 @@ static int bus_i2c_stop(struct udevice *bus)
 	/* send stop command */
 	writel(LPI2C_MTDR_CMD(0x2), &regs->mtdr);
 
+	start_time = get_timer(0);
 	while (1) {
 		status = readl(&regs->msr);
 		result = imx_lpci2c_check_clear_error(bus);
@@ -233,9 +234,6 @@ static int bus_i2c_read(struct udevice *bus, u32 chip, u8 *buf, int len)
 	result = bus_i2c_receive(bus, buf, len);
 	if (result)
 		return result;
-	result = bus_i2c_stop(bus);
-	if (result)
-		return result;
 
 	return result;
 }
@@ -248,9 +246,6 @@ static int bus_i2c_write(struct udevice *bus, u32 chip, u8 *buf, int len)
 	if (result)
 		return result;
 	result = bus_i2c_send(bus, buf, len);
-	if (result)
-		return result;
-	result = bus_i2c_stop(bus);
 	if (result)
 		return result;
 
@@ -381,7 +376,7 @@ static int imx_lpi2c_probe_chip(struct udevice *bus, u32 chip,
 
 static int imx_lpi2c_xfer(struct udevice *bus, struct i2c_msg *msg, int nmsgs)
 {
-	int ret = 0;
+	int ret = 0, ret_stop;
 
 	for (; nmsgs > 0; nmsgs--, msg++) {
 		debug("i2c_xfer: chip=0x%x, len=0x%x\n", msg->addr, msg->len);
@@ -398,6 +393,12 @@ static int imx_lpi2c_xfer(struct udevice *bus, struct i2c_msg *msg, int nmsgs)
 
 	if (ret)
 		debug("i2c_write: error sending\n");
+
+	ret_stop = bus_i2c_stop(bus);
+	if (ret_stop)
+		debug("i2c_xfer: stop bus error\n");
+
+	ret |= ret_stop;
 
 	return ret;
 }
@@ -454,6 +455,7 @@ static const struct dm_i2c_ops imx_lpi2c_ops = {
 
 static const struct udevice_id imx_lpi2c_ids[] = {
 	{ .compatible = "fsl,imx7ulp-lpi2c", },
+	{ .compatible = "fsl,imx8qm-lpi2c", },
 	{}
 };
 

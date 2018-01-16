@@ -14,16 +14,11 @@
 #include <errno.h>
 #include <asm/bootm.h>
 #include <asm/imx-common/boot_mode.h>
+#include <fsl_fastboot.h>
 
 #define ANDROID_IMAGE_DEFAULT_KERNEL_ADDR	0x10008000
 
 static char andr_tmp_str[ANDR_BOOT_ARGS_SIZE + 1];
-
-#ifdef CONFIG_FSL_BOOTCTL
-#include <linux/usb/ch9.h>
-#include <linux/usb/gadget.h>
-#include "../drivers/usb/gadget/bootctrl.h"
-#endif
 
 static ulong android_image_get_kernel_addr(const struct andr_img_hdr *hdr)
 {
@@ -98,11 +93,21 @@ int android_image_get_kernel(const struct andr_img_hdr *hdr, int verify,
 					serialnr.low);
 	strcat(commandline, newbootargs);
 #endif
+
+	/* append soc type into bootargs */
+	char *soc_type = getenv("soc_type");
+	if (soc_type) {
+		sprintf(newbootargs,
+			" androidboot.soc_type=%s",
+			soc_type);
+		strcat(commandline, newbootargs);
+	}
+
 	int bootdev = get_boot_device();
 	if (bootdev == SD1_BOOT || bootdev == SD2_BOOT ||
 		bootdev == SD3_BOOT || bootdev == SD4_BOOT) {
 		sprintf(newbootargs,
-			" androidboot.storage_type=sd gpt");
+			" androidboot.storage_type=sd");
 	} else if (bootdev == MMC1_BOOT || bootdev == MMC2_BOOT ||
 		bootdev == MMC3_BOOT || bootdev == MMC4_BOOT) {
 		sprintf(newbootargs,
@@ -113,6 +118,10 @@ int android_image_get_kernel(const struct andr_img_hdr *hdr, int verify,
 	} else
 		printf("boot device type is incorrect.\n");
 	strcat(commandline, newbootargs);
+	if (bootloader_gpt_overlay()) {
+		sprintf(newbootargs, " gpt");
+		strcat(commandline, newbootargs);
+	}
 
 	/* boot metric variables */
 	metrics.ble_1 = get_timer(0);
@@ -122,10 +131,6 @@ int android_image_get_kernel(const struct andr_img_hdr *hdr, int verify,
 		metrics.odt, metrics.sw);
 	strcat(commandline, newbootargs);
 
-#ifdef CONFIG_FSL_BOOTCTL
-	sprintf(newbootargs, " androidboot.slot_suffix=%s", get_slot_suffix());
-	strcat(commandline, newbootargs);
-#endif
 #ifdef CONFIG_AVB_SUPPORT
 	/* secondary cmdline added by avb */
 	char *bootargs_sec = getenv("bootargs_sec");
@@ -146,6 +151,20 @@ int android_image_get_kernel(const struct andr_img_hdr *hdr, int verify,
 		strcat(commandline, bootargs_3rd);
 	}
 #endif
+
+	/* Add 'append_bootargs' to hold some paramemters which need to be appended
+	 * to bootargs */
+	char *append_bootargs = getenv("append_bootargs");
+	if (append_bootargs) {
+		if (strlen(append_bootargs) + 2 >
+				(sizeof(commandline) - strlen(commandline))) {
+			printf("The 'append_bootargs' is too long to be appended to bootargs\n");
+		} else {
+			strcat(commandline, " ");
+			strcat(commandline, append_bootargs);
+		}
+	}
+
 	printf("Kernel command line: %s\n", commandline);
 	setenv("bootargs", commandline);
 

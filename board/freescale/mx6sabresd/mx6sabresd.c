@@ -1,5 +1,6 @@
 /*
  * Copyright (C) 2012-2016 Freescale Semiconductor, Inc.
+ * Copyright 2017 NXP
  *
  * Author: Fabio Estevam <fabio.estevam@freescale.com>
  *
@@ -1201,7 +1202,7 @@ void ldo_mode_set(int ldo_bypass)
 		 * VDDARM:0.975V@400M; VDDSOC:1.175V@400M
 		 * MX6DL:
 		 * VDDARM:1.175V@800M; VDDSOC:1.175V@800M
-		 * VDDARM:1.075V@400M; VDDSOC:1.175V@400M
+		 * VDDARM:1.15V@400M; VDDSOC:1.175V@400M
 		 */
 		is_400M = set_anatop_bypass(2);
 		if (is_mx6dqp()) {
@@ -1216,7 +1217,7 @@ void ldo_mode_set(int ldo_bypass)
 
 		if (is_400M) {
 			if (is_mx6dl())
-				vddarm = 0x1f;
+				vddarm = 0x22;
 			else
 				vddarm = 0x1b;
 		} else {
@@ -1290,7 +1291,7 @@ void ldo_mode_set(int ldo_bypass)
 		 * VDDARM:0.975V@400M; VDDSOC:1.175V@400M
 		 * MX6DL:
 		 * VDDARM:1.175V@800M; VDDSOC:1.175V@800M
-		 * VDDARM:1.075V@400M; VDDSOC:1.175V@400M
+		 * VDDARM:1.15V@400M; VDDSOC:1.175V@400M
 		 */
 		is_400M = set_anatop_bypass(2);
 		if (is_mx6dqp()) {
@@ -1302,7 +1303,7 @@ void ldo_mode_set(int ldo_bypass)
 
 		if (is_400M) {
 			if (is_mx6dl())
-				vddarm = 0x1f;
+				vddarm = 0x22;
 			else
 				vddarm = 0x1b;
 		} else {
@@ -1338,6 +1339,11 @@ int board_late_init(void)
 {
 #ifdef CONFIG_CMD_BMODE
 	add_board_boot_modes(board_boot_modes);
+#endif
+
+	setenv("tee", "no");
+#ifdef CONFIG_IMX_OPTEE
+	setenv("tee", "yes");
 #endif
 
 #ifdef CONFIG_ENV_VARS_UBOOT_RUNTIME_CONFIG
