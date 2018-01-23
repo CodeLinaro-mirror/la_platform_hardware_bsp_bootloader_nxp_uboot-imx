@@ -622,6 +622,9 @@ int power_init_board(void)
 	reg |= PFUZE3000_SW1AB_SETP(9750);
 	pmic_reg_write(p, PFUZE3000_SW1BVOLT, reg);
 
+	/* change sw3 mode to avoid DDR power off */
+	pmic_reg_read(p, PFUZE3000_SW3MODE, &reg);
+	pmic_reg_write(p, PFUZE3000_SW3MODE, reg | 0x20);
 	return 0;
 }
 #endif
