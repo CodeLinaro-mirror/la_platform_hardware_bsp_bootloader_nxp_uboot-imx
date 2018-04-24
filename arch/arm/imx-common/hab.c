@@ -111,7 +111,6 @@
  * +------------+ + CSF_PAD_SIZE
  */
 
-static bool is_hab_enabled(void);
 
 #if !defined(CONFIG_SPL_BUILD)
 
@@ -394,7 +393,7 @@ U_BOOT_CMD(
 
 #endif /* !defined(CONFIG_SPL_BUILD) */
 
-static bool is_hab_enabled(void)
+bool is_hab_enabled(void)
 {
 	struct imx_sec_config_fuse_t *fuse =
 		(struct imx_sec_config_fuse_t *)&imx_sec_config_fuse;
