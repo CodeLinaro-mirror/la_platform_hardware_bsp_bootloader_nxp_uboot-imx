@@ -1293,7 +1293,8 @@ static AvbABOps fsl_avb_ab_ops = {
 static AvbAtxOps fsl_avb_atx_ops = {
 	.ops = NULL,
 	.read_permanent_attributes = fsl_read_permanent_attributes,
-	.read_permanent_attributes_hash = fsl_read_permanent_attributes_hash
+	.read_permanent_attributes_hash = fsl_read_permanent_attributes_hash,
+	.set_key_version = fsl_set_key_version
 };
 #endif
 static AvbOps fsl_avb_ops = {
@@ -1610,6 +1611,10 @@ int do_boota(cmd_tbl_t *cmdtp, int flag, int argc, char * const argv[]) {
 		/* we should use avb_part_data->data as boot image */
 		/* boot image is already read by avb */
 		hdr = (struct andr_img_hdr *)avb_loadpart->data;
+		if (android_image_check_header(hdr)) {
+			printf("boota: bad boot image magic\n");
+			goto fail;
+		}
 		slot = avb_out_data->ab_suffix;
 		if (avb_result == AVB_AB_FLOW_RESULT_OK)
 			printf(" verify OK, boot '%s%s'\n",
@@ -1639,6 +1644,7 @@ int do_boota(cmd_tbl_t *cmdtp, int flag, int argc, char * const argv[]) {
 		}
 #endif
 		image_size = avb_loadpart->data_size;
+		memcpy((void *)(ulong)(hdr->kernel_addr - hdr->page_size), (void *)hdr, image_size);
 	} else if (lock_status == FASTBOOT_LOCK) { /* && verify fail */
 		/* if in lock state, verify enforce fail */
 		printf(" verify FAIL, state: LOCK\n");
@@ -1783,9 +1789,9 @@ dt_read_done:
 	if (!is_recovery_mode)
 		boot_args[2] = NULL;
 #endif
-	/* we should free the avb_out_data but should not free the bootimage */
+
 	if (avb_out_data != NULL)
-		avb_slot_verify_data_free_fast(avb_out_data);
+		avb_slot_verify_data_free(avb_out_data);
 
 #ifdef CONFIG_IMX_TRUSTY_OS
 	/* Trusty keymaster needs some parameters before it work */
