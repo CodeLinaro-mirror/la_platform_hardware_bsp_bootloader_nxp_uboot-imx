@@ -1641,8 +1641,22 @@ int do_boota(cmd_tbl_t *cmdtp, int flag, int argc, char * const argv[]) {
 	bool allow_fail = (lock_status == FASTBOOT_UNLOCK ? true : false);
 	avb_metric = get_timer(0);
 	/* if in lock state, do avb verify */
-	avb_result = avb_ab_flow_fast(&fsl_avb_ab_ops, requested_partitions, allow_fail,
+#ifndef CONFIG_DUAL_BOOTLOADER
+	avb_result = avb_ab_flow_fast(
+			 &fsl_avb_ab_ops, requested_partitions, allow_fail,
+			 AVB_HASHTREE_ERROR_MODE_RESTART_AND_INVALIDATE,
+			 &avb_out_data);
+#else
+	/* We will only verify single one slot which has been selected in SPL */
+	avb_result = avb_flow_dual_uboot(&fsl_avb_ab_ops, requested_partitions, allow_fail,
 			AVB_HASHTREE_ERROR_MODE_RESTART_AND_INVALIDATE, &avb_out_data);
+
+	/* Goto fail early if current slot is not bootable. */
+	if (avb_result == AVB_AB_FLOW_RESULT_ERROR_NO_BOOTABLE_SLOTS) {
+		printf("boota: slot verify fail!\n");
+		goto fail;
+	}
+#endif
 	/* get the duration of avb */
 	metrics.avb = get_timer(avb_metric);
 
