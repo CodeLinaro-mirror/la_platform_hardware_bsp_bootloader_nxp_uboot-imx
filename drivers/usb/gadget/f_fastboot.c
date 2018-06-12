@@ -1556,7 +1556,9 @@ void bootimg_print_image_hdr(struct andr_img_hdr *hdr)
 #endif
 }
 
+#if !defined(CONFIG_AVB_SUPPORT) || !defined(CONFIG_MMC)
 static struct andr_img_hdr boothdr __aligned(ARCH_DMA_MINALIGN);
+#endif
 
 #ifdef CONFIG_IMX_TRUSTY_OS
 void trusty_setbootparameter(struct andr_img_hdr *hdr, AvbABFlowResult avb_result) {
@@ -1605,7 +1607,6 @@ int do_boota(cmd_tbl_t *cmdtp, int flag, int argc, char * const argv[]) {
 	AvbSlotVerifyData *avb_out_data;
 	AvbPartitionData *avb_loadpart;
 
-#ifdef CONFIG_FASTBOOT_LOCK
 	/* check lock state */
 	FbLockState lock_status = fastboot_get_lock_stat();
 	if (lock_status == FASTBOOT_LOCK_ERROR) {
@@ -1664,56 +1665,15 @@ int do_boota(cmd_tbl_t *cmdtp, int flag, int argc, char * const argv[]) {
 #endif
 		image_size = avb_loadpart->data_size;
 		memcpy((void *)(ulong)(hdr->kernel_addr - hdr->page_size), (void *)hdr, image_size);
-	} else if (lock_status == FASTBOOT_LOCK) { /* && verify fail */
-		/* if in lock state, verify enforce fail */
-		printf(" verify FAIL, state: LOCK\n");
-		goto fail;
-	} else { /* lock_status == FASTBOOT_UNLOCK && get unacceptable verify fail */
-		/* if in unlock state, log the verify state */
-		printf(" verify FAIL, state: UNLOCK\n");
-#endif
-		/* if lock/unlock not enabled or verify fail
-		 * in unlock state, will try boot */
-		size_t num_read;
-		hdr = &boothdr;
+	} else {
+		/* Fall into fastboot mode if get unacceptable error from avb
+		 * or verify fail in lock state.
+		 */
+		if (lock_status == FASTBOOT_LOCK)
+			printf(" verify FAIL, state: LOCK\n");
 
-		char bootimg[8];
-		slot = select_slot(&fsl_avb_ab_ops);
-		if (slot == NULL) {
-			printf("boota: no bootable slot\n");
-			goto fail;
-		}
-		sprintf(bootimg, "boot%s", slot);
-		printf(" boot '%s' still\n", bootimg);
-		/* maybe we should use bootctl to select a/b
-		 * but libavb doesn't export a/b select */
-		if (fsl_avb_ops.read_from_partition(&fsl_avb_ops, bootimg,
-					0, sizeof(boothdr), hdr, &num_read) != AVB_IO_RESULT_OK &&
-				num_read != sizeof(boothdr)) {
-			printf("boota: read bootimage head error\n");
-			goto fail;
-		}
-		if (android_image_check_header(hdr)) {
-			printf("boota: bad boot image magic\n");
-			goto fail;
-		}
-		image_size = android_image_get_end(hdr) - (ulong)hdr;
-		if (fsl_avb_ops.read_from_partition(&fsl_avb_ops, bootimg,
-				0, image_size, (void *)(ulong)(hdr->kernel_addr - hdr->page_size), &num_read) != AVB_IO_RESULT_OK
-				&& num_read != image_size) {
-			printf("boota: read boot image error\n");
-			goto fail;
-		}
-		char bootargs_sec[ANDR_BOOT_ARGS_SIZE];
-		sprintf(bootargs_sec, "androidboot.slot_suffix=%s", slot);
-		setenv("bootargs_sec", bootargs_sec);
-#ifdef CONFIG_SYSTEM_RAMDISK_SUPPORT
-		if(!is_recovery_mode)
-			fastboot_setup_system_boot_args(slot, true);
-#endif
-#ifdef CONFIG_FASTBOOT_LOCK
+		goto fail;
 	}
-#endif
 
 	flush_cache((ulong)load_addr, image_size);
 	hdrload = (struct andr_img_hdr *)(ulong)(hdr->kernel_addr - hdr->page_size);
