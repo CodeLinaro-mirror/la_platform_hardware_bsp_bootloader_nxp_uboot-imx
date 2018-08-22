@@ -1314,10 +1314,11 @@ static AvbAtxOps fsl_avb_atx_ops = {
 	.read_permanent_attributes = fsl_read_permanent_attributes,
 	.read_permanent_attributes_hash = fsl_read_permanent_attributes_hash,
 #ifdef CONFIG_IMX_TRUSTY_OS
-	.set_key_version = fsl_write_rollback_index_rpmb
+	.set_key_version = fsl_write_rollback_index_rpmb,
 #else
-	.set_key_version = fsl_set_key_version
+	.set_key_version = fsl_set_key_version,
 #endif
+	.get_random = fsl_get_random
 };
 #endif
 static AvbOps fsl_avb_ops = {
@@ -2979,6 +2980,27 @@ static void cb_flashing(struct usb_ep *ep, struct usb_request *req)
 			strcpy(response, "FAILInternal error!");
 		else
 			strcpy(response, "OKAY");
+	} else if (endswith(cmd, FASTBOOT_AT_GET_UNLOCK_CHALLENGE)) {
+		if (avb_atx_get_unlock_challenge(fsl_avb_ops.atx_ops,
+						interface.transfer_buffer, &download_bytes))
+			strcpy(response, "FAILInternal error!");
+		else
+			strcpy(response, "OKAY");
+	} else if (endswith(cmd, FASTBOOT_AT_UNLOCK_VBOOT)) {
+#ifdef CONFIG_AT_AUTHENTICATE_UNLOCK
+		if (avb_atx_verify_unlock_credential(fsl_avb_ops.atx_ops,
+							interface.transfer_buffer))
+			strcpy(response, "FAILIncorrect unlock credential!");
+		else {
+#endif
+			status = do_fastboot_unlock(true);
+			if (status != FASTBOOT_LOCK_ERROR)
+				strcpy(response, "OKAY");
+			else
+				strcpy(response, "FAILunlock device failed.");
+#ifdef CONFIG_AT_AUTHENTICATE_UNLOCK
+		}
+#endif
 	}
 #endif /* CONFIG_AVB_ATX */
 #ifdef CONFIG_ANDROID_THINGS_SUPPORT
@@ -3014,11 +3036,18 @@ static void cb_flashing(struct usb_ep *ep, struct usb_request *req)
 		strcpy(response, "OKAY");
 	} else if (endswith(cmd, "unlock")) {
 		printf("flashing unlock.\n");
+#ifdef CONFIG_AVB_ATX
+		/* We should do nothing here For Android Things which
+		 * enables the authenticated unlock feature.
+		 */
+		strcpy(response, "OKAY");
+#else
 		status = do_fastboot_unlock(false);
 		if (status != FASTBOOT_LOCK_ERROR)
 			strcpy(response, "OKAY");
 		else
 			strcpy(response, "FAILunlock device failed.");
+#endif
 	} else if (endswith(cmd, "lock")) {
 		printf("flashing lock.\n");
 		status = do_fastboot_lock();
@@ -3086,7 +3115,8 @@ static void cb_flash(struct usb_ep *ep, struct usb_request *req)
 	/* initialize the response buffer */
 	fb_response_str = response;
 
-#ifdef CONFIG_FASTBOOT_LOCK
+	/* Always enable image flash for Android Things. */
+#if defined(CONFIG_FASTBOOT_LOCK) && !defined(CONFIG_AVB_ATX)
 	int status;
 	status = fastboot_get_lock_stat();
 
@@ -3108,12 +3138,15 @@ static void cb_flash(struct usb_ep *ep, struct usb_request *req)
 
 #ifdef CONFIG_FSL_FASTBOOT
 #ifdef CONFIG_FASTBOOT_LOCK
-	int gpt_valid_pre = 0;
 	int gpt_valid_pst = 0;
+#if !defined(CONFIG_AVB_ATX)
+	int gpt_valid_pre = 0;
 	if (strncmp(cmd, "gpt", 3) == 0)
 		gpt_valid_pre = partition_table_valid();
 #endif
+#endif
 	rx_process_flash(cmd);
+
 #ifdef CONFIG_FASTBOOT_LOCK
 	if (strncmp(cmd, "gpt", 3) == 0) {
 		gpt_valid_pst = partition_table_valid();
@@ -3122,13 +3155,18 @@ static void cb_flash(struct usb_ep *ep, struct usb_request *req)
 		   it can find the "misc" partition to r/w. */
 		if(gpt_valid_pst)
 			_fastboot_load_partitions();
+		/* We can always flash images for Anroid Things so we
+		 * don't need the unlock here.
+		 */
+#if !defined(CONFIG_AVB_ATX)
 		/* If gpt invalid -> valid, write unlock status, also wipe data. */
 		if ((gpt_valid_pre == 0) && (gpt_valid_pst == 1))
 			do_fastboot_unlock(true);
+#endif
 	}
 
 #endif
-#endif
+#endif /* CONFIG_FSL_FASTBOOT */
 	fastboot_tx_write_str(response);
 }
 #endif
@@ -3149,7 +3187,7 @@ static void cb_erase(struct usb_ep *ep, struct usb_request *req)
 	/* initialize the response buffer */
 	fb_response_str = response;
 
-#ifdef CONFIG_FASTBOOT_LOCK
+#if defined(CONFIG_FASTBOOT_LOCK) && !defined(CONFIG_AVB_ATX)
 	FbLockState status;
 	status = fastboot_get_lock_stat();
 	if (status == FASTBOOT_LOCK) {
