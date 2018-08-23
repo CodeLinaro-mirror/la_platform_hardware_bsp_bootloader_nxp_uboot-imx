@@ -50,14 +50,13 @@ static int booti_setup(bootm_headers_t *images)
 		image_size = le64_to_cpu(ih->image_size);
 	}
 
-#ifdef CONFIG_SECURE_BOOT
+#if defined(CONFIG_SECURE_BOOT) && !defined(CONFIG_AVB_SUPPORT)
 	extern uint32_t authenticate_image(
 			uint32_t ddr_start, uint32_t image_size);
 	if (authenticate_image(images->ep, image_size) == 0) {
 		printf("Authenticate Image Fail, Please check\n");
 		return 1;
 	}
-
 #endif
 
 	/*
