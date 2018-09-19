@@ -3525,7 +3525,7 @@ static FbLockState do_fastboot_unlock(bool force)
 		fastboot_wipe_data_partition();
 		printf("Wipe /data completed.\n");
 
-#if defined(CONFIG_AVB_SUPPORT) && !defined(CONFIG_IMX_TRUSTY_OS)
+#if defined(AVB_RPMB) && !defined(CONFIG_IMX_TRUSTY_OS)
 		printf("Start stored_rollback_index wipe process....\n");
 		rbkidx_erase();
 		printf("Wipe stored_rollback_index completed.\n");
