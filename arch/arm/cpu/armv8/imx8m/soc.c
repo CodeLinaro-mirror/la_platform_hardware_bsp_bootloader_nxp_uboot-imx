@@ -201,7 +201,7 @@ static struct mm_region imx8m_mem_map[] = {
 	}, {
 		.virt = 0x100000000UL,
 		.phys = 0x100000000UL,
-		.size = 0x040000000UL,
+		.size = 0x140000000UL,
 		.attrs = PTE_BLOCK_MEMTYPE(MT_NORMAL) |
 			 PTE_BLOCK_OUTER_SHARE
 	}, {
@@ -215,23 +215,30 @@ u32 get_cpu_rev(void)
 {
 	u32 reg = readl((void __iomem *)DIGPROG);
 	u32 type = (reg >> 16) & 0xff;
+	u32 major_low = (reg >> 8) & 0xff;
 
 	reg &= 0xff;
 
-	if (reg == 0x10) {
-		/* For B0 chip, the DIGPROG is not updated, still TO1.0.
-		 * we have to check ROM version further
-		 */
-		uint32_t rom_version;
-		rom_version = readl((void __iomem *)0x800);
-		if (rom_version != 0x10) {
-			rom_version = readl((void __iomem *)0x83c);
-			if (rom_version >= 0x20)
-				reg = 0x20;
+	/* iMX8MM */
+	 if (major_low == 0x41) {
+		return ((type + 1) << 12) | reg;
+	} else {
+		/* iMX8MQ */
+		if (reg == 0x10) {
+			/* For B0 chip, the DIGPROG is not updated, still TO1.0.
+			 * we have to check ROM version further
+			 */
+			uint32_t rom_version;
+			rom_version = readl((void __iomem *)0x800);
+			if (rom_version != 0x10) {
+				rom_version = readl((void __iomem *)0x83c);
+				if (rom_version >= 0x20)
+					reg = 0x20;
+			}
 		}
-	}
 
-	return (type << 12) | reg;
+		return (type << 12) | reg;
+	}
 }
 
 void imx_set_wdog_powerdown(bool enable)
@@ -249,11 +256,15 @@ void imx_set_wdog_powerdown(bool enable)
 int arch_cpu_init(void)
 {
 	/*
-	 * Init timer at very early state, because sscg pll setting
-	 * will use it
+	 * Init timer at very early state, because pll setting will use it,
+	 * Rom Turnned off SCTR, enable it before timer_init
 	 */
+
+	clock_enable(CCGR_SCTR, 1);
 	timer_init();
+#ifdef CONFIG_SPL_BUILD
 	clock_init();
+#endif
 
 	imx_set_wdog_powerdown(false);
 
@@ -312,9 +323,15 @@ int arch_auxiliary_core_check_up(u32 core_id)
 
 enum boot_device get_boot_device(void)
 {
+	u32 soc_sbmr = readl(SRC_BASE_ADDR + 0x58);
+#ifdef CONFIG_IMX8MM
+	struct bootrom_sw_info **p =
+		(struct bootrom_sw_info **)ROM_SW_INFO_ADDR;
+#else
 	struct bootrom_sw_info **p =
 		is_soc_rev(CHIP_REV_1_0)? (struct bootrom_sw_info **)ROM_SW_INFO_ADDR_A0 :
 		(struct bootrom_sw_info **)ROM_SW_INFO_ADDR;
+#endif
 
 	enum boot_device boot_dev = SD1_BOOT;
 	u8 boot_type = (*p)->boot_dev_type;
@@ -343,6 +360,8 @@ enum boot_device get_boot_device(void)
 		boot_dev = USB_BOOT;
 		break;
 	default:
+		if (((soc_sbmr & 0x00007FFF) >> 12) == 0x4)
+			boot_dev = QSPI_BOOT;
 		break;
 	}
 
@@ -370,7 +389,7 @@ int mmc_get_env_dev(void)
 
 	/* If not boot from sd/mmc, use default value */
 	if ((boot_type != BOOT_TYPE_SD) && (boot_type != BOOT_TYPE_MMC))
-		return CONFIG_SYS_MMC_ENV_DEV;
+		return getenv_ulong("mmcdev", 10, CONFIG_SYS_MMC_ENV_DEV);
 
 	return board_mmc_get_env_dev(devno);
 }
@@ -440,6 +459,7 @@ static int ft_add_optee_node(void *fdt, bd_t *bd)
 
 int ft_system_setup(void *blob, bd_t *bd)
 {
+#ifndef CONFIG_IMX8MM
 	if (get_boot_device() == USB_BOOT) {
 		const char *nodes_path[] = {
 			"/dcss@32e00000",
@@ -534,7 +554,7 @@ usb_modify_speed:
 			}
 		}
 	}
-
+#endif
 	return ft_add_optee_node(blob, bd);
 }
 #endif
@@ -580,7 +600,6 @@ int arch_misc_init(void)
 }
 #endif
 
-#ifdef CONFIG_USB_XHCI_IMX8M
 #define FSL_SIP_GPC			0xC2000000
 #define FSL_SIP_CONFIG_GPC_PM_DOMAIN	0x03
 int imx8m_usb_power(int usb_id, bool on)
@@ -597,4 +616,3 @@ int imx8m_usb_power(int usb_id, bool on)
 
 	return 0;
 }
-#endif

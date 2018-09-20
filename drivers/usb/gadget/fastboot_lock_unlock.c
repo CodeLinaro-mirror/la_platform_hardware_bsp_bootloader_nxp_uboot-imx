@@ -121,17 +121,25 @@ bool valid_tos() {
 /*
  * This will return FASTBOOT_LOCK, FASTBOOT_UNLOCK or FASTBOOT_ERROR
  */
-static inline unsigned char decrypt_lock_store(unsigned char* bdata) {
-	if (*bdata >= FASTBOOT_LOCK_NUM)
-		return FASTBOOT_LOCK_ERROR;
+#ifndef CONFIG_IMX_TRUSTY_OS
+static FbLockState decrypt_lock_store(unsigned char* bdata) {
+	if (!strncmp((const char *)bdata, "locked", strlen("locked")))
+		return FASTBOOT_LOCK;
+	else if (!strncmp((const char *)bdata, "unlocked", strlen("unlocked")))
+		return FASTBOOT_UNLOCK;
 	else
-		return *bdata;
+		return FASTBOOT_LOCK_ERROR;
 }
-
 static inline int encrypt_lock_store(FbLockState lock, unsigned char* bdata) {
-	*bdata  = lock;
+	if (FASTBOOT_LOCK == lock)
+		strncpy((char *)bdata, "locked", strlen("locked"));
+	else if (FASTBOOT_UNLOCK == lock)
+		strncpy((char *)bdata, "unlocked", strlen("unlocked"));
+	else
+		return -1;
 	return 0;
 }
+#endif
 #else
 
 static int sha1sum(unsigned char* data, int len, unsigned char* output) {
@@ -155,7 +163,7 @@ static int generate_salt(unsigned char* salt) {
 
 }
 
-static unsigned char decrypt_lock_store(unsigned char *bdata) {
+static FbLockState decrypt_lock_store(unsigned char *bdata) {
 	unsigned char plain_data[ENDATA_LEN];
 	int p = 0, ret;
 

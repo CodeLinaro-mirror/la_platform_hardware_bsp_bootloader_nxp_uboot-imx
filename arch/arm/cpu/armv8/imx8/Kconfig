@@ -10,6 +10,11 @@ config IMX_SMMU
 	help
 	  Enable the SMMU for peripherals on i.MX8
 
+config AHAB_BOOT
+	bool "Support i.MX8 AHAB features"
+	help
+	  This option enables the support for AHAB secure boot.
+
 config IMX8
 	bool
 	default y
@@ -24,6 +29,9 @@ config IMX8QXP
 
 config SYS_SOC
 	default "imx8"
+
+config SMC_FUSE
+        bool "Call fuse commands through SMC"
 
 choice
 	prompt "MX8 board select"
