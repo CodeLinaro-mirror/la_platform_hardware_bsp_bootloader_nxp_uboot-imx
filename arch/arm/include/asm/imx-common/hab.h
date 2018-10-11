@@ -140,10 +140,8 @@ typedef void hapi_clock_init_t(void);
 #define HAB_ENG_SW		0xff   /* Software engine */
 
 #ifdef CONFIG_ROM_UNIFIED_SECTIONS
-#ifdef CONFIG_IMX8MQ
+#ifdef CONFIG_ARM64
 #define HAB_RVT_BASE			0x00000880
-#elif defined(CONFIG_IMX8MM)
-#define HAB_RVT_BASE			0x00000900
 #else
 #define HAB_RVT_BASE			0x00000100
 #endif
@@ -179,10 +177,6 @@ typedef void hapi_clock_init_t(void);
 		((size_t)(((const struct hab_hdr *)&(hdr))->len[0] << 8) \
 		 + (size_t)((const struct hab_hdr *)&(hdr))->len[1])
 
-#define HAB_TAG_IVT       0xD1
-#define IVT_HDR_LEN       0x20
-#define HAB_MAJ_VER       0x40
-#define HAB_MAJ_MASK      0xF0
 /* ----------- end of HAB API updates ------------*/
 
 bool is_hab_enabled(void);

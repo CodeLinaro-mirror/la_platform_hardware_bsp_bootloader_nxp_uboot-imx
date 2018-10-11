@@ -401,10 +401,7 @@ static inline unsigned int rdo_max_power(u32 rdo)
 
 #define TCPC_LOG_BUFFER_SIZE 1024
 
-struct tcpc_port;
-
 typedef void (*ss_mux_sel)(enum typec_cc_polarity pol);
-typedef int (*ext_pd_switch_setup)(struct tcpc_port *port_p);
 
 enum tcpc_port_type {
 	TYPEC_PORT_DFP,
@@ -420,8 +417,6 @@ struct tcpc_port_config {
 	uint32_t max_snk_ma;
 	uint32_t max_snk_mw;
 	uint32_t op_snk_mv;
-	bool disable_pd;
-	ext_pd_switch_setup switch_setup_func;
 };
 
 struct tcpc_port {
@@ -437,7 +432,6 @@ struct tcpc_port {
 };
 
 int tcpc_set_cc_to_source(struct tcpc_port *port);
-int tcpc_set_cc_to_sink(struct tcpc_port *port);
 int tcpc_set_plug_orientation(struct tcpc_port *port, enum typec_cc_polarity polarity);
 int tcpc_get_cc_status(struct tcpc_port *port, enum typec_cc_polarity *polarity, enum typec_cc_state *state);
 int tcpc_clear_alert(struct tcpc_port *port, uint16_t clear_mask);
@@ -445,10 +439,8 @@ int tcpc_send_command(struct tcpc_port *port, uint8_t command);
 int tcpc_polling_reg(struct tcpc_port *port, uint8_t reg,
 	uint8_t reg_width, uint16_t mask, uint16_t value, ulong timeout_ms);
 int tcpc_setup_dfp_mode(struct tcpc_port *port);
-int tcpc_setup_ufp_mode(struct tcpc_port *port);
 int tcpc_disable_src_vbus(struct tcpc_port *port);
 int tcpc_init(struct tcpc_port *port, struct tcpc_port_config config, ss_mux_sel ss_sel_func);
-bool tcpc_pd_sink_check_charging(struct tcpc_port *port);
 void tcpc_print_log(struct tcpc_port *port);
 
 #endif /* __TCPCI_H */

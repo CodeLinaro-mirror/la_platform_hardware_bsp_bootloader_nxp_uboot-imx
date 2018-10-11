@@ -30,8 +30,8 @@
 #include <gis.h>
 #endif
 
-#ifdef CONFIG_IMX_MIPI_DSI_BRIDGE
-#include <imx_mipi_dsi_bridge.h>
+#ifdef CONFIG_MXC_MIPI_DSI_NORTHWEST
+#include <mipi_dsi_northwest.h>
 #endif
 
 #define	PS2KHZ(ps)	(1000000000UL / (ps))
@@ -90,7 +90,7 @@ void mxs_lcd_get_panel(struct display_panel *dispanel)
 static void mxs_lcd_init(GraphicDevice *panel,
 			struct ctfb_res_modes *mode, int bpp)
 {
-	struct mxs_lcdif_regs *regs = (struct mxs_lcdif_regs *)(ulong)(panel->isaBase);
+	struct mxs_lcdif_regs *regs = (struct mxs_lcdif_regs *)(panel->isaBase);
 	uint32_t word_len = 0, bus_width = 0;
 	uint8_t valid_data = 0;
 
@@ -130,26 +130,15 @@ static void mxs_lcd_init(GraphicDevice *panel,
 	writel(valid_data << LCDIF_CTRL1_BYTE_PACKING_FORMAT_OFFSET,
 		&regs->hw_lcdif_ctrl1);
 
-#ifdef CONFIG_IMX_MIPI_DSI_BRIDGE
-	writel(LCDIF_CTRL2_OUTSTANDING_REQS_REQ_16, &regs->hw_lcdif_ctrl2);
-#endif
-
 	mxsfb_system_setup();
 
 	writel((mode->yres << LCDIF_TRANSFER_COUNT_V_COUNT_OFFSET) | mode->xres,
 		&regs->hw_lcdif_transfer_count);
 
-#ifdef CONFIG_IMX_SEC_MIPI_DSI
-	writel(LCDIF_VDCTRL0_ENABLE_PRESENT |
-		LCDIF_VDCTRL0_VSYNC_PERIOD_UNIT |
-		LCDIF_VDCTRL0_VSYNC_PULSE_WIDTH_UNIT |
-		mode->vsync_len, &regs->hw_lcdif_vdctrl0);
-#else
 	writel(LCDIF_VDCTRL0_ENABLE_PRESENT | LCDIF_VDCTRL0_ENABLE_POL |
 		LCDIF_VDCTRL0_VSYNC_PERIOD_UNIT |
 		LCDIF_VDCTRL0_VSYNC_PULSE_WIDTH_UNIT |
 		mode->vsync_len, &regs->hw_lcdif_vdctrl0);
-#endif
 	writel(mode->upper_margin + mode->lower_margin +
 		mode->vsync_len + mode->yres,
 		&regs->hw_lcdif_vdctrl1);
@@ -184,7 +173,7 @@ static void mxs_lcd_init(GraphicDevice *panel,
 
 void lcdif_power_down(void)
 {
-	struct mxs_lcdif_regs *regs = (struct mxs_lcdif_regs *)(ulong)(panel.isaBase);
+	struct mxs_lcdif_regs *regs = (struct mxs_lcdif_regs *)(panel.isaBase);
 	int timeout = 1000000;
 
 #ifdef CONFIG_MX6
@@ -194,8 +183,8 @@ void lcdif_power_down(void)
 	if (!panel.frameAdrs)
 		return;
 
-#ifdef CONFIG_IMX_MIPI_DSI_BRIDGE
-	imx_mipi_dsi_bridge_disable();
+#ifdef CONFIG_MXC_MIPI_DSI_NORTHWEST
+	mipi_dsi_northwest_shutdown();
 #endif
 
 	writel(panel.frameAdrs, &regs->hw_lcdif_cur_buf_reg);
@@ -294,14 +283,43 @@ void *video_hw_init(void)
 	/* Wipe framebuffer */
 	memset(fb, 0, panel.memSize);
 
-	panel.frameAdrs = (ulong)fb;
+	panel.frameAdrs = (u32)fb;
 
 	printf("%s\n", panel.modeIdent);
 
-#ifdef CONFIG_IMX_MIPI_DSI_BRIDGE
-	imx_mipi_dsi_bridge_mode_set(&fbmode);
-	imx_mipi_dsi_bridge_enable();
+#ifdef CONFIG_MXC_MIPI_DSI_NORTHWEST
+	struct mipi_dsi_northwest_panel_device *pdevice;
+
+	/* Setup DSI host driver */
+	mipi_dsi_northwest_setup(DSI_RBASE, SIM0_RBASE);
+
+#ifdef CONFIG_HX8363
+	/* Setup hx8363 panel driver */
+	hx8363_init();
 #endif
+
+	pdevice = (struct mipi_dsi_northwest_panel_device *)malloc(sizeof(struct mipi_dsi_northwest_panel_device));
+	if (!pdevice) {
+		printf("Error allocating MIPI panel device!\n");
+		free(fb);
+		return NULL;
+	}
+
+	/* Using the panel parameters to create a DSI panel device */
+	pdevice->bpp = bpp;
+	pdevice->data_lane_num = 2;
+	pdevice->mode = fbmode;
+	pdevice->name = fbmode.name;
+	pdevice->virtual_ch_id = 0;
+	pdevice->host = NULL;
+
+	/* Register a panel device */
+	mipi_dsi_northwest_register_panel_device(pdevice);
+
+	/* Enable the MIPI DSI host to work */
+	mipi_dsi_northwest_enable();
+#endif
+
 
 	/* Start framebuffer */
 	mxs_lcd_init(&panel, &mode, bpp);

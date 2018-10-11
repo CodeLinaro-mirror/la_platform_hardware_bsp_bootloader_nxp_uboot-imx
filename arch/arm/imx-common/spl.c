@@ -15,7 +15,6 @@
 #include <spl.h>
 #include <asm/imx-common/boot_mode.h>
 #include <asm/imx-common/hab.h>
-#include <g_dnl.h>
 
 #if defined(CONFIG_MX6)
 /* determine boot device from SRC_SBMR1 (BOOT_CFG[4:1]) or SRC_GPR9 register */
@@ -103,26 +102,15 @@ u32 spl_boot_device(void)
 	case SD1_BOOT:
 	case MMC1_BOOT:
 		return BOOT_DEVICE_MMC1;
-#if defined(CONFIG_IMX8MM)
-	case SD2_BOOT:
-	case MMC2_BOOT:
-		return BOOT_DEVICE_MMC1;
-	case SD3_BOOT:
-	case MMC3_BOOT:
-		return BOOT_DEVICE_MMC2;
-#else
 	case SD2_BOOT:
 	case MMC2_BOOT:
 		return BOOT_DEVICE_MMC2;
-#endif
 	case NAND_BOOT:
 		return BOOT_DEVICE_NAND;
 	case USB_BOOT:
-		return BOOT_DEVICE_BOARD;
+		return BOOT_DEVICE_USB;
 	case SPI_NOR_BOOT:
 		return BOOT_DEVICE_SPI;
-	case QSPI_BOOT:
-		return BOOT_DEVICE_NOR;
 	default:
 		return BOOT_DEVICE_NONE;
 	}
@@ -136,7 +124,6 @@ u32 spl_boot_mode(const u32 boot_device)
 	/* for MMC return either RAW or FAT mode */
 	case SD1_BOOT:
 	case SD2_BOOT:
-	case SD3_BOOT:
 #if defined(CONFIG_SPL_FAT_SUPPORT)
 		return MMCSD_MODE_FS;
 #else
@@ -146,7 +133,6 @@ u32 spl_boot_mode(const u32 boot_device)
 
 	case MMC1_BOOT:
 	case MMC2_BOOT:
-	case MMC3_BOOT:
 #if defined(CONFIG_SPL_FAT_SUPPORT)
 		return MMCSD_MODE_FS;
 #elif defined(CONFIG_SUPPORT_EMMC_BOOT)
@@ -162,15 +148,6 @@ u32 spl_boot_mode(const u32 boot_device)
 }
 #endif
 
-#endif
-
-#ifdef CONFIG_SPL_USB_GADGET_SUPPORT
-int g_dnl_bind_fixup(struct usb_device_descriptor *dev, const char *name)
-{
-	put_unaligned(CONFIG_G_DNL_PRODUCT_NUM + 0xfff, &dev->idProduct);
-
-	return 0;
-}
 #endif
 
 #if defined(CONFIG_SECURE_BOOT)
