@@ -184,6 +184,9 @@ int power_init_board(void)
 }
 #endif
 
+#define ASRC_SBMR1 0x30390058
+#define ASRC_SBMR2 0x30390070
+
 void spl_board_init(void)
 {
 	enable_tzc380();
@@ -192,6 +195,10 @@ void spl_board_init(void)
 	setup_i2c(0, CONFIG_SYS_I2C_SPEED, 0x7f, &i2c_pad_info1);
 
 	power_init_board();
+
+	printf("BOOT MR1 0x%x, BOOT MR2 0x%x\n",
+		*(volatile uint32_t*)ASRC_SBMR1,
+		*(volatile uint32_t*)ASRC_SBMR2);
 
 	/* DDR initialization */
 	spl_dram_init();
