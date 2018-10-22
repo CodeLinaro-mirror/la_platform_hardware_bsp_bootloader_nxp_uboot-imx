@@ -12,6 +12,7 @@
 #include <miiphy.h>
 #include <netdev.h>
 #include <asm/imx-common/iomux-v3.h>
+#include <asm/imx-common/boot_mode.h>
 #include <asm-generic/gpio.h>
 #include <fsl_esdhc.h>
 #include <mmc.h>
@@ -24,6 +25,7 @@
 #include <power/pmic.h>
 #include <usb.h>
 #include <dwc3-uboot.h>
+#include "board_id.h"
 
 DECLARE_GLOBAL_DATA_PTR;
 
@@ -344,6 +346,8 @@ int board_usb_cleanup(int index, enum usb_init_type init)
 
 int board_init(void)
 {
+	printf("Board id: %i\n", get_board_id());
+
 	board_qspi_init();
 
 #ifdef CONFIG_FEC_MXC

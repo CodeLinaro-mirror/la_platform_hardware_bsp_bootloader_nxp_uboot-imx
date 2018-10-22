@@ -4,9 +4,12 @@
 # SPDX-License-Identifier:      GPL-2.0+
 #
 
-obj-y += imx8m_phanbell.o
+obj-y += imx8m_phanbell.o board_id.o
 
 ifdef CONFIG_SPL_BUILD
 obj-y += spl.o
-obj-y += ddr/ddr_init.o ddr/ddrphy_train.o ddr/helper.o
+obj-y += ddr/helper.o ddr/wait_ddrphy_training_complete.o
+obj-y += ddr/ddr_init_micron_3gb.o ddr/ddrphy_train_micron_3gb.o
+obj-y += ddr/ddr_init_micron_1gb.o ddr/ddrphy_train_micron_1gb.o
+obj-y += ddr/ddr_init_hynix_1gb.o ddr/ddrphy_train_hynix_1gb.o
 endif
