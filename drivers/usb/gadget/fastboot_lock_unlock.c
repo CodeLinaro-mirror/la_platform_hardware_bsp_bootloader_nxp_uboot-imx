@@ -272,10 +272,15 @@ static inline unsigned char lock_enable_parse(unsigned char* bdata) {
 		return *(bdata + SECTOR_SIZE -1);
 }
 
+#define FORCE_UNLOCKED_STATE
+
 static FbLockState g_lockstat = FASTBOOT_UNLOCK;
 
 #ifdef CONFIG_IMX_TRUSTY_OS
 FbLockState fastboot_get_lock_stat(void) {
+#ifdef FORCE_UNLOCKED_STATE
+	return FASTBOOT_UNLOCK;
+#else
 	uint8_t l_status;
 	int ret;
 	/*
@@ -292,7 +297,7 @@ FbLockState fastboot_get_lock_stat(void) {
 		return g_lockstat;
 	else
 		return l_status;
-
+#endif
 }
 
 int fastboot_set_lock_stat(FbLockState lock) {
@@ -367,6 +372,9 @@ fail2:
 }
 
 FbLockState fastboot_get_lock_stat(void) {
+#ifdef FORCE_UNLOCKED_STATE
+	return FASTBOOT_UNLOCK;
+#else
 	struct blk_desc *fs_dev_desc;
 	disk_partition_t fs_partition;
 	unsigned char *bdata;
@@ -405,6 +413,7 @@ FbLockState fastboot_get_lock_stat(void) {
 fail:
 	free(bdata);
 	return ret;
+#endif
 }
 #endif
 
