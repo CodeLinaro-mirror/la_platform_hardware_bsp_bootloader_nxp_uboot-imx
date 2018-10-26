@@ -12,6 +12,7 @@
 #include "fsl_caam.h"
 #include "fsl_avbkey.h"
 
+#define FORCE_SLOT_ALWAYS_VALID
 #if defined(CONFIG_DUAL_BOOTLOADER) || !defined(CONFIG_SPL_BUILD)
 static const char* slot_suffixes[2] = {"_a", "_b"};
 
@@ -20,7 +21,9 @@ static const char* slot_suffixes[2] = {"_a", "_b"};
  */
 void fsl_slot_set_unbootable(AvbABSlotData* slot) {
 	slot->priority = 0;
+#ifndef FORCE_SLOT_ALWAYS_VALID
 	slot->tries_remaining = 0;
+#endif
 	slot->successful_boot = 0;
 }
 
@@ -385,7 +388,9 @@ int mmc_load_image_raw_sector_dual_uboot(
 		goto end;
 	} else if (!ab_data.slots[slot_index_to_boot].successful_boot &&
 		   (ab_data.slots[slot_index_to_boot].tries_remaining > 0)) {
+#ifndef FORCE_SLOT_ALWAYS_VALID
 		ab_data.slots[slot_index_to_boot].tries_remaining -= 1;
+#endif
 	}
 	printf("Booting from bootloader%s...\n", slot_suffixes[slot_index_to_boot]);
 
@@ -826,7 +831,9 @@ AvbABFlowResult avb_ab_flow_fast(AvbABOps* ab_ops,
 	/* ... and decrement tries remaining, if applicable. */
 	if (!ab_data.slots[slot_index_to_boot].successful_boot &&
 	    (ab_data.slots[slot_index_to_boot].tries_remaining > 0)) {
+#ifndef FORCE_SLOT_ALWAYS_VALID
 		ab_data.slots[slot_index_to_boot].tries_remaining -= 1;
+#endif
 	}
 
 out:

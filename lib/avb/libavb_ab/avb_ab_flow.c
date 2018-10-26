@@ -24,6 +24,8 @@
 
 #include "avb_ab_flow.h"
 
+#define FORCE_SLOT_ALWAYS_VALID
+
 bool avb_ab_data_verify_and_byteswap(const AvbABData* src, AvbABData* dest) {
   /* Ensure magic is correct. */
   if (avb_safe_memcmp(src->magic, AVB_AB_MAGIC, AVB_AB_MAGIC_LEN) != 0) {
@@ -138,7 +140,9 @@ static bool slot_is_bootable(AvbABSlotData* slot) {
 
 static void slot_set_unbootable(AvbABSlotData* slot) {
   slot->priority = 0;
+#ifndef FORCE_SLOT_ALWAYS_VALID
   slot->tries_remaining = 0;
+#endif
   slot->successful_boot = 0;
 }
 
@@ -372,7 +376,9 @@ AvbABFlowResult avb_ab_flow(AvbABOps* ab_ops,
   /* ... and decrement tries remaining, if applicable. */
   if (!ab_data.slots[slot_index_to_boot].successful_boot &&
       ab_data.slots[slot_index_to_boot].tries_remaining > 0) {
+#ifndef FORCE_SLOT_ALWAYS_VALID
     ab_data.slots[slot_index_to_boot].tries_remaining -= 1;
+#endif
   }
 
 out:
