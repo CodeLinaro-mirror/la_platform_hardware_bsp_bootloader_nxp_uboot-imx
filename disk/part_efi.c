@@ -162,7 +162,7 @@ static int validate_gpt_entries(gpt_header *gpt_h, gpt_entry *gpt_e)
 		le32_to_cpu(gpt_h->sizeof_partition_entry));
 
 	if (calc_crc32 != le32_to_cpu(gpt_h->partition_entry_array_crc32)) {
-		debug("%s: 0x%x != 0x%x\n",
+		printf("%s: 0x%x != 0x%x\n",
 		       "GUID Partition Table Entry Array CRC is wrong",
 		       le32_to_cpu(gpt_h->partition_entry_array_crc32),
 		       calc_crc32);
@@ -268,21 +268,21 @@ int part_get_info_efi(struct blk_desc *dev_desc, int part,
 	/* This function validates AND fills in the GPT header and PTE */
 	if (is_gpt_valid(dev_desc, GPT_PRIMARY_PARTITION_TABLE_LBA,
 			gpt_head, &gpt_pte) != 1) {
-		debug("%s: *** ERROR: Invalid GPT ***\n", __func__);
+		printf("%s: *** ERROR: Invalid GPT ***\n", __func__);
 		if (is_gpt_valid(dev_desc, (dev_desc->lba - 1),
 				 gpt_head, &gpt_pte) != 1) {
 			printf("%s: *** ERROR: Invalid Backup GPT ***\n",
 			       __func__);
 			return -1;
 		} else {
-			debug("%s: ***        Using Backup GPT ***\n",
+			printf("%s: ***        Using Backup GPT ***\n",
 			       __func__);
 		}
 	}
 
 	if (part > le32_to_cpu(gpt_head->num_partition_entries) ||
 	    !is_pte_valid(&gpt_pte[part - 1])) {
-		debug("%s: *** ERROR: Invalid partition number %d ***\n",
+		printf("%s: Invalid partition number %d\n",
 			__func__, part);
 #if !defined(CONFIG_DUAL_BOOTLOADER) || !defined(CONFIG_SPL_BUILD)
 		free(gpt_pte);
@@ -915,8 +915,10 @@ static int is_gpt_valid(struct blk_desc *dev_desc, u64 lba,
 		return 0;
 	}
 
-	if (validate_gpt_header(pgpt_head, (lbaint_t)lba, dev_desc->lba))
+	if (validate_gpt_header(pgpt_head, (lbaint_t)lba, dev_desc->lba)) {
+		printf("gpt header invalid\n");
 		return 0;
+	}
 
 	/* Read and allocate Partition Table Entries */
 	*pgpt_pte = alloc_read_gpt_entries(dev_desc, pgpt_head);
@@ -935,6 +937,7 @@ static int is_gpt_valid(struct blk_desc *dev_desc, u64 lba,
 	 */
 		free(*pgpt_pte);
 #endif
+		printf("gpt entry invalid\n");
 		return 0;
 	}
 	/* We're done, all's well */
@@ -1026,7 +1029,7 @@ static int is_pte_valid(gpt_entry * pte)
 	if (memcmp(pte->partition_type_guid.b, unused_guid.b,
 		sizeof(unused_guid.b)) == 0) {
 
-		debug("%s: Found an unused PTE GUID at 0x%08X\n", __func__,
+		printf("%s: Found an unused PTE GUID at 0x%08X\n", __func__,
 		      (unsigned int)(uintptr_t)pte);
 
 		return 0;
