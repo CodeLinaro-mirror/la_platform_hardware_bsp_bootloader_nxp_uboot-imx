@@ -133,7 +133,7 @@ void lpddr4_800MHz_cfg_umctl2(void)
 	dwc_ddrphy_apb_wr(DDRC_PCTRL_0(0), 0x00000001);
 	dwc_ddrphy_apb_wr(DDRC_PCFGQOS0_0(0), 0x00000e00);
 	dwc_ddrphy_apb_wr(DDRC_PCFGQOS1_0(0), 0x000007ff);
-	dwc_ddrphy_apb_wr(DDRC_PCFGWQOS0_0(0), 0x000007ff);
+	dwc_ddrphy_apb_wr(DDRC_PCFGWQOS0_0(0), 0x00000e00);
 	dwc_ddrphy_apb_wr(DDRC_PCFGWQOS1_0(0), 0x000007ff);
 	dwc_ddrphy_apb_wr(DDRC_FREQ1_DERATEEN(0), 0x00000202);
 	dwc_ddrphy_apb_wr(DDRC_FREQ1_DERATEINT(0), 0xec78f4b5);
