@@ -377,7 +377,7 @@ int board_late_init(void)
 	if ((baseboard_id == ENTERPRISE_MICRON_1G) ||
 			(baseboard_id == ENTERPRISE_HYNIX_1G)) {
 		/* 1G DDR size */
-		setenv("bootargs_ram_capacity", "cma=296M galcore.contiguousSize=8388608");
+		setenv("bootargs_ram_capacity", "cma=384M");
 	} else {
 		/* 3G DDR size */
 		setenv("bootargs_ram_capacity", "cma=384M");
