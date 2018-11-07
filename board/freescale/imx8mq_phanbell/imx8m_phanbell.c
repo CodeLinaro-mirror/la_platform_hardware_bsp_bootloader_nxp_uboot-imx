@@ -142,6 +142,7 @@ static int gpio_get_value_legacy(unsigned gpio)
 	return val;
 }
 
+#if 0 // old ID scheme, deprecate
 int get_imx8m_baseboard_id(void)
 {
 	int  i = 0, value = 0;
@@ -171,20 +172,21 @@ int get_imx8m_baseboard_id(void)
 
 	return baseboard_id;
 }
+#endif
+
 #ifdef CONFIG_IMX_TRUSTY_OS
 int get_tee_load(ulong *load)
 {
 	int board_id;
 
-	board_id = get_imx8m_baseboard_id();
+	board_id = get_board_id();
 	/* load TEE to the last 32M of DDR */
-	if ((board_id == ENTERPRISE_MICRON_1G) ||
-			(board_id == ENTERPRISE_HYNIX_1G)) {
-		/* for 1G DDR board */
-		*load = (ulong)TEE_LOAD_ADDR_1G;
-	} else {
-		/* for 3G DDR board  */
+	if (board_id == 0) {
+		/* for 3G DDR board */
 		*load = (ulong)TEE_LOAD_ADDR_3G;
+	} else {
+		/* for 1G DDR board  */
+		*load = (ulong)TEE_LOAD_ADDR_1G;
 	}
 
 	return 0;
@@ -193,19 +195,18 @@ int get_tee_load(ulong *load)
 
 int dram_init(void)
 {
-	int baseboard_id;
+	int board_id;
 	uint32_t ddr_size = 0;
 	/* different boards have different DDR type, distinguish the DDR
 	 * type by board id.
 	 */
-	baseboard_id = get_imx8m_baseboard_id();
-	if ((baseboard_id == ENTERPRISE_MICRON_1G) ||
-			(baseboard_id == ENTERPRISE_HYNIX_1G)) {
+	board_id = get_board_id();
+	if (board_id == 0) {
+		/* 3G DDR size */
+		ddr_size = 0xc0000000;
+	} else{
 		/* 1G DDR size */
 		ddr_size = 0x40000000;
-	} else{
-		/* Default to use 3G DDR size */
-		ddr_size = 0xc0000000;
 	}
 
 	/* rom_pointer[1] contains the size of TEE occupies */
@@ -372,14 +373,12 @@ int board_late_init(void)
 #ifdef CONFIG_ENV_IS_IN_MMC
 	board_late_mmc_env_init();
 #endif
-	int baseboard_id;
-	baseboard_id = get_imx8m_baseboard_id();
-	if ((baseboard_id == ENTERPRISE_MICRON_1G) ||
-			(baseboard_id == ENTERPRISE_HYNIX_1G)) {
-		/* 1G DDR size */
+	int board_id = get_board_id();
+	if (board_id == 0) {
+		/* 3G DDR size */
 		setenv("bootargs_ram_capacity", "cma=384M");
 	} else {
-		/* 3G DDR size */
+		/* 1G DDR size */
 		setenv("bootargs_ram_capacity", "cma=384M");
 	}
 

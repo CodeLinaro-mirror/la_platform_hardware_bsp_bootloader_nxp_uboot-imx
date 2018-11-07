@@ -133,7 +133,7 @@ char *fastboot_common_var[FASTBOOT_COMMON_VAR_NUM] = {
 	"variant",
 	"battery-soc-ok",
 #if defined(CONFIG_ANDROID_THINGS_SUPPORT) && defined(CONFIG_ARCH_IMX8M)
-	"baseboard_id"
+	"board_id"
 #endif
 };
 
@@ -2657,7 +2657,7 @@ static void uuid_hex2string(uint8_t *uuid, char* buf, uint32_t uuid_len, uint32_
 #endif
 
 #if defined(CONFIG_ANDROID_THINGS_SUPPORT) && defined(CONFIG_ARCH_IMX8M)
-int get_imx8m_baseboard_id(void);
+int get_board_id(void);
 #endif
 
 static int get_single_var(char *cmd, char *response)
@@ -2778,16 +2778,16 @@ static int get_single_var(char *cmd, char *response)
 #endif
 	}
 #if defined(CONFIG_ANDROID_THINGS_SUPPORT) && defined(CONFIG_ARCH_IMX8M)
-	else if (!strcmp_l1("baseboard_id", cmd)) {
-		int baseboard_id;
+	else if (!strcmp_l1("board_id", cmd)) {
+		int board_id;
 
-		baseboard_id = get_imx8m_baseboard_id();
-		if (baseboard_id < 0) {
-			printf("Get baseboard id failed!\n");
-			strncat(response, "Get baseboard id failed!", chars_left);
+		board_id = get_board_id();
+		if (board_id < 0) {
+			printf("Get board id failed!\n");
+			strncat(response, "Get board id failed!", chars_left);
 			return -1;
 		} else
-			snprintf(response + strlen(response), chars_left, "0x%x", baseboard_id);
+			snprintf(response + strlen(response), chars_left, "0x%x", board_id);
 	}
 #endif
 #ifdef CONFIG_AVB_ATX
